@@ -61,8 +61,8 @@ open "macos-app/build/Device Launcher.app"
 | 項目 | 内容 |
 |---|---|
 | Display name | カードの表示名 |
-| Identifier | カードの識別名。`Bitwig Preset` の場合はプリセットのファイル名（例 `Warm Pad` または `Warm Pad.bwpreset`） |
 | Format | Bitwig Native / VST3 / CLAP / VST2 / Bitwig Preset |
+| Identifier | `Bitwig Preset` を選んだときだけ表示。プリセットのファイル名を入力する（例 `Warm Pad` または `Warm Pad.bwpreset`）。 |
 | Device ID | デバイスのID（[取得方法](#device-idの調べ方)）。`Bitwig Preset` を選ぶとこの欄は非表示になる。 |
 
 4. `Add Card` を押して登録する。

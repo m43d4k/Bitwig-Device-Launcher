@@ -14,6 +14,7 @@ final class LibraryEditor: NSWindowController {
     private let identifier = NSTextField(string: "")
     private let format = NSPopUpButton()
     private let deviceID = NSTextField(string: "")
+    private var identifierRow: NSGridRow?
     private var deviceIDRow: NSGridRow?
     private let position = NSPopUpButton()
 
@@ -42,6 +43,7 @@ final class LibraryEditor: NSWindowController {
         format.addItems(withTitles: DeviceFormat.allCases.map(\.title))
         format.target = self
         format.action = #selector(changeFormat)
+        identifier.placeholderString = "Warm Pad"
         position.addItems(withTitles: InsertPosition.allCases.map(\.rawValue))
         position.target = self
         position.action = #selector(changePosition)
@@ -58,10 +60,11 @@ final class LibraryEditor: NSWindowController {
         columns.alignment = .top
         let grid = NSGridView(views: [
             [NSTextField(labelWithString: "Display name"), titleField],
-            [NSTextField(labelWithString: "Identifier"), identifier],
             [NSTextField(labelWithString: "Format"), format],
+            [NSTextField(labelWithString: "Identifier"), identifier],
             [NSTextField(labelWithString: "Device ID"), deviceID],
         ])
+        identifierRow = grid.row(at: 2)
         deviceIDRow = grid.row(at: 3)
         grid.column(at: 1).xPlacement = .fill
         grid.rowSpacing = 8
@@ -151,17 +154,18 @@ final class LibraryEditor: NSWindowController {
     private func loadCard() {
         let card = read().categories[safe: categories.selection]?
             .subcategories[safe: subcategories.selection]?.cards[safe: cards.selection]
+        let isPreset = card?.format == .preset
         titleField.stringValue = card?.title ?? ""
-        identifier.stringValue = card.map { $0.format == .preset ? $0.insertionID : $0.identifier } ?? ""
+        identifier.stringValue = isPreset ? card?.insertionID ?? "" : ""
         format.selectItem(at: DeviceFormat.allCases.firstIndex(of: card?.format ?? .native) ?? 0)
-        deviceID.stringValue = card?.deviceID ?? ""
+        deviceID.stringValue = isPreset ? "" : card?.deviceID ?? ""
         changeFormat()
     }
 
     @objc private func changeFormat() {
         let isPreset = format.titleOfSelectedItem == DeviceFormat.preset.title
+        identifierRow?.isHidden = !isPreset
         deviceIDRow?.isHidden = isPreset
-        identifier.placeholderString = isPreset ? "Warm Pad" : nil
     }
 
     @objc private func changePosition() {
@@ -226,19 +230,18 @@ final class LibraryEditor: NSWindowController {
                 throw LauncherError("Select a device to update.")
             }
             let title = titleField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            let name = identifier.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !title.isEmpty, !name.isEmpty else {
-                throw LauncherError("Enter the display name and identifier.")
+            guard !title.isEmpty else {
+                throw LauncherError("Enter the display name.")
             }
             if title != existing?.title { try validateImageName(title) }
             let kind = DeviceFormat.allCases[format.indexOfSelectedItem]
-            let cardIdentifier: String
+            let cardIdentifier: String?
             let id: String?
             if kind == .preset {
                 cardIdentifier = try DeviceFormat.presetFilename(for: identifier.stringValue)
                 id = nil
             } else {
-                cardIdentifier = name
+                cardIdentifier = nil
                 let value = deviceID.stringValue
                 id = value.isEmpty ? "" : try kind.canonicalID(value)
             }

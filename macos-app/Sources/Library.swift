@@ -77,14 +77,14 @@ struct LauncherError: LocalizedError {
 struct DeviceCard: Codable, Identifiable {
     var id = UUID()
     var title: String
-    var identifier: String
+    var identifier: String?
     var format: DeviceFormat
     var deviceID: String?
     var image: String? // Imported image path from older libraries.
 
     var insertionID: String {
         // Earlier preset cards stored the filename in deviceID.
-        deviceID ?? (format == .preset ? identifier : "")
+        deviceID ?? (format == .preset ? identifier : nil) ?? ""
     }
 }
 
