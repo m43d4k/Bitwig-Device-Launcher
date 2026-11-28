@@ -65,8 +65,9 @@ final class LauncherPanel: NSPanel, NSWindowDelegate {
         closeSettings()
     }
 
-    func fit(to screen: NSScreen) {
+    func prepareToShow(on screen: NSScreen) {
         targetScreen = screen
+        rebuild()
         applyWindowLayout(canvas.settings?.layoutValue ?? library.layout)
     }
 
@@ -111,7 +112,7 @@ final class LauncherPanel: NSPanel, NSWindowDelegate {
     func prepare(library: LauncherLibrary, store: LibraryStore?) {
         self.library = library
         self.store = store
-        rebuild()
+        if isVisible { rebuild() }
     }
 
     private func rebuild() {
@@ -135,7 +136,11 @@ final class LauncherPanel: NSPanel, NSWindowDelegate {
             }
         }
         tabs = categoryButtons + subcategoryButtons
-        cards = (subcategory?.cards ?? []).map(makeCard)
+        if let category, let subcategory {
+            cards = subcategory.cards.map { makeCard($0, category: category.name, subcategory: subcategory.name) }
+        } else {
+            cards = []
+        }
         let body: [NSView] = cards.isEmpty ? [
             NSTextField(labelWithString: "Add devices from the menu bar’s Edit Library… item.")
         ] : cards
@@ -154,7 +159,7 @@ final class LauncherPanel: NSPanel, NSWindowDelegate {
         return (button, selected)
     }
 
-    private func makeCard(_ card: DeviceCard) -> ActionButton {
+    private func makeCard(_ card: DeviceCard, category: String, subcategory: String) -> ActionButton {
         let button = ActionButton(card.title) { [weak self] in self?.onInsert?(card) }
         button.isBordered = false
         button.imagePosition = .imageAbove
@@ -163,7 +168,7 @@ final class LauncherPanel: NSPanel, NSWindowDelegate {
         styleTitle(button, title: card.title, color: .white, size: 12)
         button.setAccessibilityLabel(card.title)
         button.toolTip = card.identifier
-        let url = store?.imageURL(card.image)
+        let url = store?.imageURL(for: card, category: category, subcategory: subcategory)
         if let url, let image = NSImage(contentsOf: url), image.size.height > 0 {
             button.image = image
             button.setButtonType(.momentaryChange)

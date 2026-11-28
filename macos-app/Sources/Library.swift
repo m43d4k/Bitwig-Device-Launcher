@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 
 enum DeviceFormat: String, CaseIterable, Codable {
     case native = "bitwig-native"
@@ -63,7 +63,7 @@ struct DeviceCard: Codable, Identifiable {
     var identifier: String
     var format: DeviceFormat
     var deviceID: String
-    var image: String
+    var image: String? // Imported image path from older libraries.
 }
 
 struct Subcategory: Codable, Identifiable {
@@ -137,7 +137,15 @@ struct LibraryStore {
     }
 
     func save(_ library: LauncherLibrary) throws {
-        try FileManager.default.createDirectory(at: images, withIntermediateDirectories: true)
+        let manager = FileManager.default
+        try manager.createDirectory(at: images, withIntermediateDirectories: true)
+        for category in library.categories {
+            for subcategory in category.subcategories {
+                if let folder = imageDirectory(category: category.name, subcategory: subcategory.name) {
+                    try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+                }
+            }
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         var data = try encoder.encode(library)
@@ -145,22 +153,29 @@ struct LibraryStore {
         try data.write(to: file, options: .atomic)
     }
 
-    func imageURL(_ relativePath: String) -> URL? {
+    func imageURL(for card: DeviceCard, category: String, subcategory: String) -> URL? {
+        if Self.isValidImageName(card.title),
+           let folder = imageDirectory(category: category, subcategory: subcategory) {
+            let image = folder.appendingPathComponent(card.title + ".png", isDirectory: false)
+            if FileManager.default.fileExists(atPath: image.path) { return image }
+        }
+        guard let relativePath = card.image else { return nil }
         let parts = relativePath.split(separator: "/", omittingEmptySubsequences: false)
         guard parts.count == 2, parts[0] == "Images", !parts[1].isEmpty,
               parts[1].lowercased().hasSuffix(".png") else { return nil }
-        return images.appendingPathComponent(String(parts[1]))
+        return images.appendingPathComponent(String(parts[1]), isDirectory: false)
     }
 
-    func importImage(_ source: URL) throws -> String {
-        let data = try Data(contentsOf: source)
-        guard data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]),
-              let image = NSImage(data: data), image.isValid else {
-            throw LauncherError("Choose a valid PNG image.")
+    private func imageDirectory(category: String, subcategory: String) -> URL? {
+        guard Self.isValidImageName(category), Self.isValidImageName(subcategory) else {
+            return nil
         }
-        let path = "Images/\(UUID().uuidString.lowercased()).png"
-        try FileManager.default.createDirectory(at: images, withIntermediateDirectories: true)
-        try data.write(to: directory.appendingPathComponent(path), options: .atomic)
-        return path
+        return images.appendingPathComponent(category, isDirectory: true)
+            .appendingPathComponent(subcategory, isDirectory: true)
+    }
+
+    static func isValidImageName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains(":")
+            && name.rangeOfCharacter(from: .controlCharacters) == nil
     }
 }

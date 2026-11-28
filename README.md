@@ -65,10 +65,19 @@ open "macos-app/build/Device Launcher.app"
 | Format | Bitwig Native / VST3 / CLAP / VST2 |
 | Device ID | デバイスのID（[取得方法](#device-idの調べ方)） |
 
-4. `Choose PNG…` からPNG画像を選択する。
-5. `Add Card` を押して登録する。
+4. `Add Card` を押して登録する。
 
 登録済みのカードは `Update Card` で更新できる。
+
+### カード画像の追加
+
+`Display name` と同じ名前のPNGを、カードが属するカテゴリーとサブカテゴリーのフォルダに置く。
+
+```text
+My Library/Device Launcher/Images/<カテゴリー>/<サブカテゴリー>/<Display name>.png
+```
+
+サブカテゴリーの登録時に対応するフォルダが作られる。画像はランチャーを開くと読み込まれ、画像がないカードは表示名だけで表示される。カードの名前や登録先を変えた場合は、PNGのファイル名や配置先も合わせる。
 
 ### デバイスの挿入
 

@@ -101,7 +101,6 @@ public final class InsertionTestExtension extends ControllerExtension {
 
     private void report(String message) {
         getHost().println(message);
-        getHost().showPopupNotification(message);
     }
 
     @Override

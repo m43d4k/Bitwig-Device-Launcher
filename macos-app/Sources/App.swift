@@ -193,7 +193,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
             panel.prepare(library: library, store: store)
             launcher = panel
         }
-        launcher?.fit(to: screen)
+        launcher?.prepareToShow(on: screen)
         launcher?.orderFrontRegardless()
         launcher?.makeKey()
     }
@@ -222,8 +222,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         if editor == nil {
             editor = LibraryEditor(
                 read: { [weak self] in self?.library ?? LauncherLibrary() },
-                update: { [weak self] edit in try self?.updateLibrary(edit) },
-                store: { [weak self] in self?.store }
+                update: { [weak self] edit in try self?.updateLibrary(edit) }
             )
         }
         editor?.refresh()

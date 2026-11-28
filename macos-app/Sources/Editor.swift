@@ -1,12 +1,10 @@
 import AppKit
-import UniformTypeIdentifiers
 
 final class LibraryEditor: NSWindowController {
     typealias Edit = (inout LauncherLibrary) throws -> Void
 
     private let read: () -> LauncherLibrary
     private let update: (Edit) throws -> Void
-    private let store: () -> LibraryStore?
     private let categories = EditorList()
     private let subcategories = EditorList()
     private let cards = EditorList()
@@ -16,17 +14,12 @@ final class LibraryEditor: NSWindowController {
     private let identifier = NSTextField(string: "")
     private let format = NSPopUpButton()
     private let deviceID = NSTextField(string: "")
-    private let imageName = NSTextField(labelWithString: "")
     private let position = NSPopUpButton()
-    private var imageSource: URL?
-    private var savedImage: String?
 
     init(read: @escaping () -> LauncherLibrary,
-         update: @escaping (Edit) throws -> Void,
-         store: @escaping () -> LibraryStore?) {
+         update: @escaping (Edit) throws -> Void) {
         self.read = read
         self.update = update
-        self.store = store
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 780, height: 610),
             styleMask: [.titled, .closable, .resizable],
@@ -65,14 +58,9 @@ final class LibraryEditor: NSWindowController {
             [NSTextField(labelWithString: "Identifier"), identifier],
             [NSTextField(labelWithString: "Format"), format],
             [NSTextField(labelWithString: "Device ID"), deviceID],
-            [NSTextField(labelWithString: "Image"), row([
-                ActionButton("Choose PNG…") { [weak self] in self?.chooseImage() }, imageName,
-            ])],
         ])
         grid.column(at: 1).xPlacement = .fill
         grid.rowSpacing = 8
-        imageName.lineBreakMode = .byTruncatingMiddle
-        imageName.maximumNumberOfLines = 1
 
         let footer = row([
             ActionButton("Add Card") { [weak self] in self?.saveCard(replace: false) },
@@ -163,19 +151,6 @@ final class LibraryEditor: NSWindowController {
         identifier.stringValue = card?.identifier ?? ""
         format.selectItem(at: DeviceFormat.allCases.firstIndex(of: card?.format ?? .native) ?? 0)
         deviceID.stringValue = card?.deviceID ?? ""
-        savedImage = card?.image
-        imageSource = nil
-        imageName.stringValue = savedImage.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
-    }
-
-    private func chooseImage() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.png]
-        panel.message = "Choose a PNG image for this device."
-        if panel.runModal() == .OK, let url = panel.url {
-            imageSource = url
-            imageName.stringValue = url.lastPathComponent
-        }
     }
 
     @objc private func changePosition() {
@@ -195,6 +170,7 @@ final class LibraryEditor: NSWindowController {
         let subcategory = subcategories.selection
         do {
             guard !name.isEmpty else { throw LauncherError("Enter a name first.") }
+            try validateImageName(name)
             try update { library in
                 if level == 0 {
                     if rename, library.categories.indices.contains(category) {
@@ -230,12 +206,12 @@ final class LibraryEditor: NSWindowController {
         let category = categories.selection
         let subcategory = subcategories.selection
         let selectedCard = cards.selection
-        var imported: URL?
         do {
             guard let group = read().categories[safe: category]?.subcategories[safe: subcategory] else {
                 throw LauncherError("Select a category and subcategory first.")
             }
-            if replace, !group.cards.indices.contains(selectedCard) {
+            let existing = replace ? group.cards[safe: selectedCard] : nil
+            if replace, existing == nil {
                 throw LauncherError("Select a device to update.")
             }
             let title = titleField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -243,21 +219,12 @@ final class LibraryEditor: NSWindowController {
             guard !title.isEmpty, !name.isEmpty else {
                 throw LauncherError("Enter the display name and identifier.")
             }
+            if title != existing?.title { try validateImageName(title) }
             let kind = DeviceFormat.allCases[format.indexOfSelectedItem]
             let id = deviceID.stringValue.isEmpty ? "" : try kind.canonicalID(deviceID.stringValue)
-            guard let store = store() else { throw LauncherError("Choose Bitwig My Library first.") }
-            let image: String
-            if let imageSource {
-                image = try store.importImage(imageSource)
-                imported = store.imageURL(image)
-            } else if let savedImage {
-                image = savedImage
-            } else {
-                throw LauncherError("Choose a PNG image first.")
-            }
             let card = DeviceCard(
-                id: replace ? group.cards[selectedCard].id : UUID(), title: title, identifier: name,
-                format: kind, deviceID: id, image: image
+                id: existing?.id ?? UUID(), title: title, identifier: name,
+                format: kind, deviceID: id, image: existing?.image
             )
             try update { library in
                 if replace {
@@ -269,8 +236,13 @@ final class LibraryEditor: NSWindowController {
             if !replace { cards.selection = group.cards.count }
             refresh()
         } catch {
-            if let imported { try? FileManager.default.removeItem(at: imported) }
             show(error)
+        }
+    }
+
+    private func validateImageName(_ name: String) throws {
+        guard LibraryStore.isValidImageName(name) else {
+            throw LauncherError("Names cannot be “.” or “..” or contain a slash, colon, or control character.")
         }
     }
 
