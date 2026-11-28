@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>dev.devicelauncher.bitwig</string>
+    <key>CFBundleExecutable</key>
+    <string>DeviceLauncher</string>
+    <key>CFBundleName</key>
+    <string>Device Launcher</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.1</string>
+    <key>CFBundleVersion</key>
+    <string>2</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>dev.devicelauncher.bitwig</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>bitwig-device-launcher</string>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>

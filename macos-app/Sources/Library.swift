@@ -1,0 +1,166 @@
+import AppKit
+
+enum DeviceFormat: String, CaseIterable, Codable {
+    case native = "bitwig-native"
+    case vst3, clap, vst2
+    case unassigned
+
+    var title: String {
+        switch self {
+        case .native: "Bitwig Native"
+        case .vst3: "VST3"
+        case .clap: "CLAP"
+        case .vst2: "VST2"
+        case .unassigned: "Unassigned"
+        }
+    }
+
+    func canonicalID(_ value: String) throws -> String {
+        guard !value.isEmpty else {
+            throw LauncherError("Enter a device ID in Edit Library.")
+        }
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              value.utf8.count <= 1024,
+              !value.unicodeScalars.contains(where: {
+                  (0...31).contains($0.value) || (127...159).contains($0.value)
+              }) else {
+            throw LauncherError("Invalid device ID.")
+        }
+        switch self {
+        case .native:
+            guard let id = UUID(uuidString: value) else {
+                throw LauncherError("Enter the UUID of the Bitwig Native device.")
+            }
+            return id.uuidString.lowercased()
+        case .vst2:
+            guard let id = Int64(value), value.first != "+",
+                  id >= Int64(Int32.min), id <= Int64(UInt32.max) else {
+                throw LauncherError("Enter the VST2 device ID as a 32-bit decimal number.")
+            }
+            return String(Int32(truncatingIfNeeded: id))
+        case .vst3, .clap:
+            return value
+        case .unassigned:
+            throw LauncherError("Choose a device format in Edit Library.")
+        }
+    }
+}
+
+enum InsertPosition: String, CaseIterable, Codable {
+    case end = "End"
+    case right = "Right"
+}
+
+struct LauncherError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+struct DeviceCard: Codable, Identifiable {
+    var id = UUID()
+    var title: String
+    var identifier: String
+    var format: DeviceFormat
+    var deviceID: String
+    var image: String
+}
+
+struct Subcategory: Codable, Identifiable {
+    var id = UUID()
+    var name: String
+    var cards: [DeviceCard] = []
+}
+
+struct Category: Codable, Identifiable {
+    var id = UUID()
+    var name: String
+    var subcategories: [Subcategory] = []
+}
+
+struct LauncherLibrary: Codable {
+    var position: InsertPosition = .end
+    var launcherWidth: Double = 760
+    var categories: [Category] = []
+    var launcherLayout: LauncherLayout?
+
+    var layout: LauncherLayout {
+        if let launcherLayout { return launcherLayout.constrained() }
+        let width = Int(min(max(360, launcherWidth), 3840).rounded())
+        return LauncherLayout(windowWidth: width)
+    }
+
+    func registeredCard(format: DeviceFormat, id: String) throws -> DeviceCard {
+        let canonical = try format.canonicalID(id)
+        for category in categories {
+            for subcategory in category.subcategories {
+                if let card = subcategory.cards.first(where: {
+                    $0.format == format && (try? format.canonicalID($0.deviceID)) == canonical
+                }) {
+                    return card
+                }
+            }
+        }
+        throw LauncherError("This format and device ID are not registered.")
+    }
+}
+
+struct LibraryStore {
+    static let libraryPathKey = "MyLibraryPath"
+
+    let directory: URL
+
+    init(myLibrary: URL) {
+        directory = myLibrary.appendingPathComponent("Device Launcher", isDirectory: true)
+    }
+
+    static var configured: LibraryStore? {
+        guard let path = UserDefaults.standard.string(forKey: libraryPathKey) else { return nil }
+        return LibraryStore(myLibrary: URL(fileURLWithPath: path, isDirectory: true))
+    }
+
+    private var file: URL { directory.appendingPathComponent("launcher.json") }
+    private var images: URL { directory.appendingPathComponent("Images", isDirectory: true) }
+
+    func load() throws -> LauncherLibrary {
+        var isDirectory: ObjCBool = false
+        let myLibrary = directory.deletingLastPathComponent()
+        guard FileManager.default.fileExists(atPath: myLibrary.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            throw LauncherError("The configured Bitwig My Library folder is unavailable.")
+        }
+        do {
+            return try JSONDecoder().decode(LauncherLibrary.self, from: Data(contentsOf: file))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return LauncherLibrary()
+        }
+    }
+
+    func save(_ library: LauncherLibrary) throws {
+        try FileManager.default.createDirectory(at: images, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        var data = try encoder.encode(library)
+        data.append(0x0a)
+        try data.write(to: file, options: .atomic)
+    }
+
+    func imageURL(_ relativePath: String) -> URL? {
+        let parts = relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts[0] == "Images", !parts[1].isEmpty,
+              parts[1].lowercased().hasSuffix(".png") else { return nil }
+        return images.appendingPathComponent(String(parts[1]))
+    }
+
+    func importImage(_ source: URL) throws -> String {
+        let data = try Data(contentsOf: source)
+        guard data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]),
+              let image = NSImage(data: data), image.isValid else {
+            throw LauncherError("Choose a valid PNG image.")
+        }
+        let path = "Images/\(UUID().uuidString.lowercased()).png"
+        try FileManager.default.createDirectory(at: images, withIntermediateDirectories: true)
+        try data.write(to: directory.appendingPathComponent(path), options: .atomic)
+        return path
+    }
+}
