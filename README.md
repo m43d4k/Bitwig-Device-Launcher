@@ -1,0 +1,150 @@
+# Bitwig Device Launcher
+
+よく使うデバイスを画像付きのカードに登録し、Bitwig Studioの選択中のトラックに挿入するmacOS用ランチャー。
+
+## 動作環境
+
+- macOS 14以降（Apple Silicon）
+- Bitwig Studio（Controller API 25対応）
+
+## インストール
+
+### 1. ビルド
+
+ビルドにはXcodeとJDK 21以降が必要。
+
+リポジトリのルートで以下のコマンドを実行する。
+
+```bash
+# macOSアプリ
+bash macos-app/build.sh
+
+# Bitwig Controller Extension
+bash controller-extension/build.sh
+```
+
+### 2. Bitwig Studioの設定
+
+以下のファイルをBitwig Studioのウィンドウにドラッグ＆ドロップする。
+
+```text
+controller-extension/build/DeviceLauncherInsertionTest.bwextension
+```
+
+`Settings → Controllers → Add Controller` を開き、`Device Launcher` の `Insertion Test` を追加して有効にする。
+
+公式ドキュメント：
+
+- [Controller Extensionのインストール](https://www.bitwig.com/support/technical_support/how-do-i-add-a-controller-extension-or-script-17/)
+- [Controllerの追加と有効化](https://www.bitwig.com/learnings/installing-activating-38/)
+
+### 3. アプリの起動と初期設定
+
+```bash
+open "macos-app/build/Device Launcher.app"
+```
+
+初回起動時にBitwig Studioの `My Library` フォルダを指定する。
+
+フォルダの場所はBitwig Studioの `Settings → Locations` で確認できる。
+
+## 使い方
+
+### デバイスの登録
+
+メニューバーのDevice Launcherアイコンから `Edit Library…` を開く。
+
+1. カテゴリーとサブカテゴリーを作成する。
+2. カードの登録先を選択する。
+3. 以下の情報を入力する。
+
+| 項目 | 内容 |
+|---|---|
+| Display name | カードの表示名 |
+| Identifier | カードの識別名 |
+| Format | Bitwig Native / VST3 / CLAP / VST2 |
+| Device ID | デバイスのID（[取得方法](#device-idの調べ方)） |
+
+4. `Choose PNG…` からPNG画像を選択する。
+5. `Add Card` を押して登録する。
+
+登録済みのカードは `Update Card` で更新できる。
+
+### デバイスの挿入
+
+1. Bitwig Studioで挿入先のトラックを選択する。
+2. メニューバーから `Show Launcher` を実行する。
+3. 挿入したいデバイスのカードをクリックする。
+
+`Esc` でランチャーを閉じる。
+
+### 挿入位置の設定
+
+エディターの `Insert position` で変更できる。
+
+| 設定 | 挿入位置 |
+|---|---|
+| End（初期値） | デバイスチェーンの末尾 |
+| Right | 選択中のデバイスの直後 |
+
+`Right` でも、デバイスが選択されていない場合は末尾に挿入する。
+
+## 外部コマンド
+
+以下のコマンドでランチャーの表示・非表示を切り替える。
+
+```bash
+open -g 'bitwig-device-launcher://toggle'
+```
+
+BetterTouchToolなどで任意のショートカットに割り当てることができる。
+
+## データの保存先
+
+登録したカード、画像、設定は以下のフォルダに保存される。
+
+```text
+My Library/Device Launcher
+```
+
+バックアップや別のMacへの移行は、このフォルダをまとめてコピーする。
+
+`My Library` の変更は、メニューバーの `Choose Bitwig My Library…` から行う。
+
+## 補足
+
+### Device IDの調べ方
+
+#### IDのコピー機能を有効にする（初回のみ）
+
+以下の場所に `config.json` を作成する。
+
+```text
+~/Library/Application Support/Bitwig/Bitwig Studio/config.json
+```
+
+以下の内容を記述する。
+
+```json
+{
+  "can-copy-device-and-param-ids": true
+}
+```
+
+すでにファイルが存在する場合は、既存の設定を残したまま項目を追加する。
+
+設定後、Bitwig Studioを再起動する。
+
+#### IDを取得する
+
+1. 登録したいデバイスをトラックに挿入する。
+2. デバイスを右クリックする。
+3. `Copy Device Id to Clipboard` を選択する。
+
+取得したIDをカードの登録時に使用する。
+
+CLAPの場合、例えば `clap:com.u-he.Hive:2.1.2` とコピーされたら、`com.u-he.Hive` の部分を使用する。
+
+## 開発
+
+設計・実装仕様については [SPEC.md](SPEC.md) を参照。
