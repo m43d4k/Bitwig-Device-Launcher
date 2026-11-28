@@ -51,75 +51,97 @@ final class LibraryEditor: NSWindowController {
         subcategories.onChange = { [weak self] in self?.refresh(resetCards: true) }
         cards.onChange = { [weak self] in self?.loadCard() }
 
-        let columns = row([
-            column("Categories", list: categories, name: categoryName, level: 0),
-            column("Subcategories", list: subcategories, name: subcategoryName, level: 1),
-            column("Devices", list: cards, name: nil, level: 2),
+        let cardFields = NSGridView(views: [
+            [vertical([NSTextField(labelWithString: "Display name"), titleField])],
+            [vertical([NSTextField(labelWithString: "Identifier"), identifier])],
+            [vertical([NSTextField(labelWithString: "Device ID"), deviceID])],
+            [row([NSTextField(labelWithString: "Format"), format])],
         ])
-        columns.distribution = .fillEqually
-        columns.alignment = .top
-        let grid = NSGridView(views: [
-            [NSTextField(labelWithString: "Display name"), titleField],
-            [NSTextField(labelWithString: "Format"), format],
-            [NSTextField(labelWithString: "Identifier"), identifier],
-            [NSTextField(labelWithString: "Device ID"), deviceID],
-        ])
-        identifierRow = grid.row(at: 2)
-        deviceIDRow = grid.row(at: 3)
-        grid.column(at: 1).xPlacement = .fill
-        grid.rowSpacing = 8
-
-        let footer = row([
-            ActionButton("Add Card") { [weak self] in self?.saveCard(replace: false) },
+        identifierRow = cardFields.row(at: 1)
+        deviceIDRow = cardFields.row(at: 2)
+        cardFields.xPlacement = .fill
+        cardFields.rowSpacing = 6
+        let cardForm = vertical([
+            heading("Devices"),
+            cardFields,
             ActionButton("Update Card") { [weak self] in self?.saveCard(replace: true) },
-            ActionButton("Move Card…") { [weak self] in self?.moveCardToGroup() },
-            NSView(),
-            NSTextField(labelWithString: "Insert position"),
-            position,
+            ActionButton("Add Card") { [weak self] in self?.saveCard(replace: false) },
         ])
-        let content = vertical([columns, grid, footer])
-        content.spacing = 16
-        content.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
-        content.alignment = .leading
+
+        let columns = NSGridView(views: [
+            [
+                groupForm("Categories", name: categoryName, level: 0),
+                groupForm("Subcategories", name: subcategoryName, level: 1),
+                cardForm,
+            ],
+            [categories, subcategories, cards],
+            [groupActions(level: 0), groupActions(level: 1), deleteButton(level: 2)],
+        ])
+        columns.xPlacement = .fill
+        columns.yPlacement = .bottom
+        columns.row(at: 1).yPlacement = .fill
+        columns.rowSpacing = 8
+        columns.columnSpacing = 16
+
+        let positionControls = vertical([NSTextField(labelWithString: "Insert position"), position])
+        let moveDown = ActionButton("Move Down") { [weak self] in self?.move(level: 2, delta: 1) }
+        let cardActions = vertical([
+            ActionButton("Move Card…") { [weak self] in self?.moveCardToGroup() },
+            ActionButton("Move Up") { [weak self] in self?.move(level: 2, delta: -1) },
+            moveDown,
+            positionControls,
+        ])
+        cardActions.setCustomSpacing(20, after: moveDown)
+
         guard let window else { return }
         let root = EditorContentView()
         window.contentView = root
-        root.addSubview(content)
-        content.translatesAutoresizingMaskIntoConstraints = false
+        for view in [columns, cardActions] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(view)
+        }
         NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            content.topAnchor.constraint(equalTo: root.topAnchor),
-            content.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            columns.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -32),
-            grid.widthAnchor.constraint(equalTo: columns.widthAnchor),
-            footer.widthAnchor.constraint(equalTo: columns.widthAnchor),
+            columns.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            columns.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
+            columns.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
+            subcategories.widthAnchor.constraint(equalTo: categories.widthAnchor),
+            cards.widthAnchor.constraint(equalTo: categories.widthAnchor, multiplier: 1.5),
+            cards.heightAnchor.constraint(greaterThanOrEqualToConstant: 150),
+            cardActions.leadingAnchor.constraint(equalTo: columns.trailingAnchor, constant: 16),
+            cardActions.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            cardActions.topAnchor.constraint(equalTo: cards.topAnchor),
+            cardActions.widthAnchor.constraint(equalToConstant: 106),
         ])
     }
 
-    private func column(_ title: String, list: EditorList, name: NSTextField?, level: Int) -> NSStackView {
-        let heading = NSTextField(labelWithString: title)
-        heading.font = .systemFont(ofSize: 14, weight: .semibold)
-        var views: [NSView] = [heading, list]
-        if let name {
-            name.placeholderString = "Name"
-            views.append(name)
-            views.append(row([
-                ActionButton("Add") { [weak self] in self?.saveGroup(level: level, rename: false) },
-                ActionButton("Rename") { [weak self] in self?.saveGroup(level: level, rename: true) },
-            ]))
-        }
-        views.append(row([
-            ActionButton("Delete") { [weak self] in self?.delete(level: level) },
+    private func groupForm(_ title: String, name: NSTextField, level: Int) -> NSStackView {
+        name.placeholderString = "Name"
+        let actions = row([
+            ActionButton("Add") { [weak self] in self?.saveGroup(level: level, rename: false) },
+            ActionButton("Rename") { [weak self] in self?.saveGroup(level: level, rename: true) },
+        ])
+        actions.distribution = .fillEqually
+        return vertical([heading(title), name, actions])
+    }
+
+    private func groupActions(level: Int) -> NSStackView {
+        let delete = deleteButton(level: level)
+        delete.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return row([
+            delete,
             ActionButton("↑") { [weak self] in self?.move(level: level, delta: -1) },
             ActionButton("↓") { [weak self] in self?.move(level: level, delta: 1) },
-        ]))
-        let result = vertical(views)
-        result.alignment = .leading
-        list.widthAnchor.constraint(equalTo: result.widthAnchor).isActive = true
-        name?.widthAnchor.constraint(equalTo: result.widthAnchor).isActive = true
-        list.heightAnchor.constraint(greaterThanOrEqualToConstant: 150).isActive = true
-        return result
+        ])
+    }
+
+    private func deleteButton(level: Int) -> ActionButton {
+        ActionButton("Delete") { [weak self] in self?.delete(level: level) }
+    }
+
+    private func heading(_ title: String) -> NSTextField {
+        let label = NSTextField(labelWithString: title)
+        label.font = .systemFont(ofSize: 14, weight: .semibold)
+        return label
     }
 
     private func row(_ views: [NSView]) -> NSStackView {
@@ -133,7 +155,9 @@ final class LibraryEditor: NSWindowController {
     private func vertical(_ views: [NSView]) -> NSStackView {
         let view = NSStackView(views: views)
         view.orientation = .vertical
+        view.alignment = .leading
         view.spacing = 6
+        NSLayoutConstraint.activate(views.map { $0.widthAnchor.constraint(equalTo: view.widthAnchor) })
         return view
     }
 
