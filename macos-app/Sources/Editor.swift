@@ -75,7 +75,7 @@ final class LibraryEditor: NSWindowController {
         content.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
         content.alignment = .leading
         guard let window else { return }
-        let root = NSView()
+        let root = EditorContentView()
         window.contentView = root
         root.addSubview(content)
         content.translatesAutoresizingMaskIntoConstraints = false
@@ -350,6 +350,27 @@ final class LibraryEditor: NSWindowController {
 
     private func show(_ error: Error) {
         NSAlert(error: error).runModal()
+    }
+}
+
+private final class EditorContentView: NSView {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        guard modifiers == .command,
+              let fieldEditor = window?.firstResponder as? NSTextView,
+              fieldEditor.isFieldEditor else {
+            return super.performKeyEquivalent(with: event)
+        }
+
+        // Accessory apps have no Edit menu to dispatch these standard text actions.
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "a": fieldEditor.selectAll(nil)
+        case "c": fieldEditor.copy(nil)
+        case "v": fieldEditor.paste(nil)
+        case "x": fieldEditor.cut(nil)
+        default: return super.performKeyEquivalent(with: event)
+        }
+        return true
     }
 }
 
