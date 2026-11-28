@@ -1,5 +1,6 @@
 package dev.devicelauncher;
 
+import java.nio.file.Path;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
@@ -32,6 +33,12 @@ record DeviceInsertion(String label, String position, Consumer<InsertionPoint> i
             case "vst2" -> {
                 int vst2Id = parseVst2Id(id);
                 yield target -> target.insertVST2Device(vst2Id);
+            }
+            case "bitwig-preset" -> {
+                if (!id.endsWith(".bwpreset") || !Path.of(id).isAbsolute()) {
+                    throw new IllegalArgumentException("invalid_preset_path");
+                }
+                yield target -> target.insertFile(id);
             }
             default -> throw new IllegalArgumentException("unsupported_format");
         };

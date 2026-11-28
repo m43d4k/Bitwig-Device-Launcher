@@ -61,13 +61,15 @@ open "macos-app/build/Device Launcher.app"
 | 項目 | 内容 |
 |---|---|
 | Display name | カードの表示名 |
-| Identifier | カードの識別名 |
-| Format | Bitwig Native / VST3 / CLAP / VST2 |
-| Device ID | デバイスのID（[取得方法](#device-idの調べ方)） |
+| Identifier | カードの識別名。`Bitwig Preset` の場合はプリセットのファイル名（例 `Warm Pad` または `Warm Pad.bwpreset`） |
+| Format | Bitwig Native / VST3 / CLAP / VST2 / Bitwig Preset |
+| Device ID | デバイスのID（[取得方法](#device-idの調べ方)）。`Bitwig Preset` を選ぶとこの欄は非表示になる。 |
 
 4. `Add Card` を押して登録する。
 
 登録済みのカードは `Update Card` で更新できる。
+
+プリセットのカードを押すと、ランチャーで選んだ `My Library` の配下を再帰的に検索する。ファイル名が完全一致する `.bwpreset` が1件だけ見つかった場合に挿入する。0件または複数件の場合は挿入しない。
 
 ### カード画像の追加
 
@@ -107,6 +109,13 @@ open -g 'bitwig-device-launcher://toggle'
 ```
 
 BetterTouchToolなどで任意のショートカットに割り当てることができる。
+
+登録済みのプリセットは、アプリの実行ファイルにファイル名を渡して挿入できる。
+
+```bash
+"macos-app/build/Device Launcher.app/Contents/MacOS/DeviceLauncher" \
+  insert --format bitwig-preset --device-id 'Warm Pad.bwpreset'
+```
 
 ## データの保存先
 

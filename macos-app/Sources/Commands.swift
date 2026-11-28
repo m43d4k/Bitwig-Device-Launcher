@@ -7,11 +7,18 @@ struct InsertReply {
 
 enum InsertionClient {
     static func insert(
-        card: DeviceCard, position: InsertPosition,
+        card: DeviceCard, position: InsertPosition, store: LibraryStore,
         baseURL: URL = URL(string: "http://127.0.0.1:43187/insert/")!
-    ) async -> InsertReply {
+    ) async -> InsertReply? {
         do {
-            let id = try card.format.canonicalID(card.deviceID)
+            let id = try card.format.canonicalID(card.insertionID)
+            let payload: String
+            if card.format == .preset {
+                guard let file = try store.presetURL(named: id) else { return nil }
+                payload = file.path
+            } else {
+                payload = id
+            }
             var request = URLRequest(
                 url: baseURL.appendingPathComponent(card.format.rawValue),
                 cachePolicy: .reloadIgnoringLocalCacheData,
@@ -20,7 +27,7 @@ enum InsertionClient {
             request.httpMethod = "POST"
             request.setValue("1", forHTTPHeaderField: "X-Bitwig-Device-Launcher")
             request.setValue(position.rawValue, forHTTPHeaderField: "X-Bitwig-Device-Launcher-Position")
-            request.httpBody = Data(id.utf8)
+            request.httpBody = Data(payload.utf8)
             let (data, response) = try await URLSession.shared.data(for: request)
             let body = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
             let status = (response as? HTTPURLResponse)?.statusCode
@@ -59,7 +66,9 @@ enum LauncherCommand {
             }
             let library = try store.load()
             let card = try library.registeredCard(format: format, id: id)
-            let reply = await InsertionClient.insert(card: card, position: library.position)
+            guard let reply = await InsertionClient.insert(
+                card: card, position: library.position, store: store
+            ) else { return 0 }
             publish(message: "\(card.title) · \(reply.message)", accepted: reply.accepted)
             print(reply.message)
             return reply.accepted ? 0 : 1
@@ -81,6 +90,6 @@ enum LauncherCommand {
     }
 
     private static var usage: LauncherError {
-        LauncherError("Usage: DeviceLauncher show | toggle | insert --format <bitwig-native|vst3|clap|vst2> --device-id <ID>")
+        LauncherError("Usage: DeviceLauncher show | toggle | insert --format <bitwig-native|vst3|clap|vst2|bitwig-preset> --device-id <ID or .bwpreset filename>")
     }
 }

@@ -14,6 +14,7 @@ final class LibraryEditor: NSWindowController {
     private let identifier = NSTextField(string: "")
     private let format = NSPopUpButton()
     private let deviceID = NSTextField(string: "")
+    private var deviceIDRow: NSGridRow?
     private let position = NSPopUpButton()
 
     init(read: @escaping () -> LauncherLibrary,
@@ -39,6 +40,8 @@ final class LibraryEditor: NSWindowController {
 
     private func configure() {
         format.addItems(withTitles: DeviceFormat.allCases.map(\.title))
+        format.target = self
+        format.action = #selector(changeFormat)
         position.addItems(withTitles: InsertPosition.allCases.map(\.rawValue))
         position.target = self
         position.action = #selector(changePosition)
@@ -59,6 +62,7 @@ final class LibraryEditor: NSWindowController {
             [NSTextField(labelWithString: "Format"), format],
             [NSTextField(labelWithString: "Device ID"), deviceID],
         ])
+        deviceIDRow = grid.row(at: 3)
         grid.column(at: 1).xPlacement = .fill
         grid.rowSpacing = 8
 
@@ -148,9 +152,16 @@ final class LibraryEditor: NSWindowController {
         let card = read().categories[safe: categories.selection]?
             .subcategories[safe: subcategories.selection]?.cards[safe: cards.selection]
         titleField.stringValue = card?.title ?? ""
-        identifier.stringValue = card?.identifier ?? ""
+        identifier.stringValue = card.map { $0.format == .preset ? $0.insertionID : $0.identifier } ?? ""
         format.selectItem(at: DeviceFormat.allCases.firstIndex(of: card?.format ?? .native) ?? 0)
         deviceID.stringValue = card?.deviceID ?? ""
+        changeFormat()
+    }
+
+    @objc private func changeFormat() {
+        let isPreset = format.titleOfSelectedItem == DeviceFormat.preset.title
+        deviceIDRow?.isHidden = isPreset
+        identifier.placeholderString = isPreset ? "Warm Pad" : nil
     }
 
     @objc private func changePosition() {
@@ -221,9 +232,18 @@ final class LibraryEditor: NSWindowController {
             }
             if title != existing?.title { try validateImageName(title) }
             let kind = DeviceFormat.allCases[format.indexOfSelectedItem]
-            let id = deviceID.stringValue.isEmpty ? "" : try kind.canonicalID(deviceID.stringValue)
+            let cardIdentifier: String
+            let id: String?
+            if kind == .preset {
+                cardIdentifier = try DeviceFormat.presetFilename(for: identifier.stringValue)
+                id = nil
+            } else {
+                cardIdentifier = name
+                let value = deviceID.stringValue
+                id = value.isEmpty ? "" : try kind.canonicalID(value)
+            }
             let card = DeviceCard(
-                id: existing?.id ?? UUID(), title: title, identifier: name,
+                id: existing?.id ?? UUID(), title: title, identifier: cardIdentifier,
                 format: kind, deviceID: id, image: existing?.image
             )
             try update { library in

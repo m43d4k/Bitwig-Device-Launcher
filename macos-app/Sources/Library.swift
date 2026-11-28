@@ -3,6 +3,7 @@ import Foundation
 enum DeviceFormat: String, CaseIterable, Codable {
     case native = "bitwig-native"
     case vst3, clap, vst2
+    case preset = "bitwig-preset"
     case unassigned
 
     var title: String {
@@ -11,13 +12,24 @@ enum DeviceFormat: String, CaseIterable, Codable {
         case .vst3: "VST3"
         case .clap: "CLAP"
         case .vst2: "VST2"
+        case .preset: "Bitwig Preset"
         case .unassigned: "Unassigned"
         }
     }
 
+    static func presetFilename(for name: String) throws -> String {
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw LauncherError("Enter the preset name in Identifier.")
+        }
+        let filename = name.hasSuffix(".bwpreset") ? name : name + ".bwpreset"
+        return try DeviceFormat.preset.canonicalID(filename)
+    }
+
     func canonicalID(_ value: String) throws -> String {
         guard !value.isEmpty else {
-            throw LauncherError("Enter a device ID in Edit Library.")
+            throw LauncherError(self == .preset
+                ? "Enter the preset name in Identifier."
+                : "Enter a device ID in Edit Library.")
         }
         guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               value.utf8.count <= 1024,
@@ -39,6 +51,11 @@ enum DeviceFormat: String, CaseIterable, Codable {
             }
             return String(Int32(truncatingIfNeeded: id))
         case .vst3, .clap:
+            return value
+        case .preset:
+            guard value.hasSuffix(".bwpreset"), value != ".bwpreset", !value.contains("/") else {
+                throw LauncherError("Enter a .bwpreset filename without a folder path.")
+            }
             return value
         case .unassigned:
             throw LauncherError("Choose a device format in Edit Library.")
@@ -62,8 +79,13 @@ struct DeviceCard: Codable, Identifiable {
     var title: String
     var identifier: String
     var format: DeviceFormat
-    var deviceID: String
+    var deviceID: String?
     var image: String? // Imported image path from older libraries.
+
+    var insertionID: String {
+        // Earlier preset cards stored the filename in deviceID.
+        deviceID ?? (format == .preset ? identifier : "")
+    }
 }
 
 struct Subcategory: Codable, Identifiable {
@@ -95,7 +117,7 @@ struct LauncherLibrary: Codable {
         for category in categories {
             for subcategory in category.subcategories {
                 if let card = subcategory.cards.first(where: {
-                    $0.format == format && (try? format.canonicalID($0.deviceID)) == canonical
+                    $0.format == format && (try? format.canonicalID($0.insertionID)) == canonical
                 }) {
                     return card
                 }
@@ -109,6 +131,7 @@ struct LibraryStore {
     static let libraryPathKey = "MyLibraryPath"
 
     let directory: URL
+    var myLibrary: URL { directory.deletingLastPathComponent() }
 
     init(myLibrary: URL) {
         directory = myLibrary.appendingPathComponent("Device Launcher", isDirectory: true)
@@ -124,7 +147,6 @@ struct LibraryStore {
 
     func load() throws -> LauncherLibrary {
         var isDirectory: ObjCBool = false
-        let myLibrary = directory.deletingLastPathComponent()
         guard FileManager.default.fileExists(atPath: myLibrary.path, isDirectory: &isDirectory),
               isDirectory.boolValue else {
             throw LauncherError("The configured Bitwig My Library folder is unavailable.")
@@ -134,6 +156,28 @@ struct LibraryStore {
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return LauncherLibrary()
         }
+    }
+
+    func presetURL(named filename: String) throws -> URL? {
+        var searchError: Error?
+        guard let files = FileManager.default.enumerator(
+            at: myLibrary, includingPropertiesForKeys: [.isRegularFileKey],
+            errorHandler: { _, error in
+                searchError = error
+                return false
+            }
+        ) else {
+            throw LauncherError("Could not search the configured Bitwig My Library folder.")
+        }
+
+        var match: URL?
+        for case let file as URL in files where file.lastPathComponent == filename {
+            guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
+            guard match == nil else { return nil }
+            match = file
+        }
+        if let searchError { throw searchError }
+        return match
     }
 
     func save(_ library: LauncherLibrary) throws {

@@ -163,7 +163,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         panel.message = "Select the My Library folder shown in Bitwig Studio’s Locations settings."
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
-        panel.directoryURL = store?.directory.deletingLastPathComponent()
+        panel.directoryURL = store?.myLibrary
         NSApp.activate()
         guard panel.runModal() == .OK, let folder = panel.url else { return }
         let selectedStore = LibraryStore(myLibrary: folder)
@@ -207,10 +207,11 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
     }
 
     private func insert(_ card: DeviceCard) {
+        guard let store else { return }
         let position = library.position
         dismissLauncher()
         Task {
-            let reply = await InsertionClient.insert(card: card, position: position)
+            guard let reply = await InsertionClient.insert(card: card, position: position, store: store) else { return }
             log("\(card.title) · \(reply.message)", failed: !reply.accepted)
         }
     }
