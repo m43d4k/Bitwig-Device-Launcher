@@ -51,6 +51,28 @@ enum InsertionClient {
     }
 }
 
+struct InsertCommand {
+    let format: DeviceFormat
+    let id: String
+
+    init?(format: String, id: String) {
+        guard let format = DeviceFormat(rawValue: format), format != .unassigned else { return nil }
+        self.format = format
+        self.id = id
+    }
+
+    init?(url: URL) {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme == LauncherCommand.scheme, components.host == "insert",
+              components.percentEncodedPath.isEmpty, components.fragment == nil,
+              components.user == nil, components.password == nil, components.port == nil,
+              let items = components.queryItems, items.count == 2,
+              let format = items.first(where: { $0.name == "format" })?.value,
+              let id = items.first(where: { $0.name == "device-id" })?.value else { return nil }
+        self.init(format: format, id: id)
+    }
+}
+
 struct DeviceSetCommand {
     let name: String
     private let headers: [String: String]
@@ -115,13 +137,13 @@ enum LauncherCommand {
             let options = [arguments[1], arguments[3]]
             guard Set(options) == Set(["--format", "--device-id"]) else { throw usage }
             let formatValue = arguments[options[0] == "--format" ? 2 : 4]
-            guard let format = DeviceFormat(rawValue: formatValue), format != .unassigned else { throw usage }
             let id = arguments[options[0] == "--device-id" ? 2 : 4]
+            guard let command = InsertCommand(format: formatValue, id: id) else { throw usage }
             guard let store = LibraryStore.configured else {
                 throw LauncherError("Open Device Launcher and choose the Bitwig My Library folder first.")
             }
             let library = try store.load()
-            let card = try library.registeredCard(format: format, id: id)
+            let card = try library.registeredCard(format: command.format, id: command.id)
             guard let reply = await InsertionClient.insert(
                 card: card, position: library.position, store: store
             ) else { return 0 }

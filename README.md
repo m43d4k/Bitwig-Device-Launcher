@@ -102,20 +102,25 @@ My Library/Device Launcher/Images/<カテゴリー>/<サブカテゴリー>/<Dis
 
 ## 外部コマンド
 
-以下のコマンドでランチャーの表示・非表示を切り替える。
+ランチャーの表示・非表示を切り替える。
 
 ```bash
 open -g 'bitwig-device-launcher://toggle'
 ```
 
-BetterTouchToolなどで任意のショートカットに割り当てることができる。
-
-登録済みのプリセットは、アプリの実行ファイルにファイル名を渡して挿入できる。
+登録済みのデバイスを、選択中のトラックに挿入する。VST3の場合は `YOUR_VST3_DEVICE_ID` を登録した [Device ID](#device-idの調べ方) に置き換える。
 
 ```bash
-"macos-app/build/Device Launcher.app/Contents/MacOS/DeviceLauncher" \
-  insert --format bitwig-preset --device-id 'Warm Pad.bwpreset'
+open -g 'bitwig-device-launcher://insert?format=vst3&device-id=YOUR_VST3_DEVICE_ID'
 ```
+
+`format` には `bitwig-native`、`vst3`、`clap`、`vst2`、`bitwig-preset` を指定できる。プリセットの場合は `device-id` に拡張子込みのファイル名を指定する。
+
+```bash
+open -g 'bitwig-device-launcher://insert?format=bitwig-preset&device-id=Warm%20Pad.bwpreset'
+```
+
+デバイスIDやファイル名に含まれるスペースや `&` は、それぞれ `%20`、`%26` にする。各コマンドはBetterTouchToolなどでショートカットに割り当てられる。
 
 ## データの保存先
 

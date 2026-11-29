@@ -82,6 +82,21 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         case "toggle":
             if launcher?.isVisible == true { dismissLauncher() }
             else { showLauncher() }
+        case "insert":
+            guard let command = InsertCommand(url: url) else {
+                log("Invalid insert URL. Specify format and device-id.", failed: true)
+                return
+            }
+            guard store != nil else {
+                log("Open Device Launcher and choose the Bitwig My Library folder first.", failed: true)
+                return
+            }
+            do {
+                let card = try library.registeredCard(format: command.format, id: command.id)
+                insert(card, dismissingLauncher: false)
+            } catch {
+                log(error.localizedDescription, failed: true)
+            }
         case "device":
             guard let command = DeviceSetCommand(url: url) else {
                 log("Invalid device set URL. Specify track=master, name, and enabled or window.", failed: true)
@@ -212,10 +227,10 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         }
     }
 
-    private func insert(_ card: DeviceCard) {
+    private func insert(_ card: DeviceCard, dismissingLauncher: Bool = true) {
         guard let store else { return }
         let position = library.position
-        dismissLauncher()
+        if dismissingLauncher { dismissLauncher() }
         Task {
             guard let reply = await InsertionClient.insert(card: card, position: position, store: store) else { return }
             log("\(card.title) · \(reply.message)", failed: !reply.accepted)
