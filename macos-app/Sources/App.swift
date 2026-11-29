@@ -4,7 +4,7 @@ import AppKit
 struct DeviceLauncherApp {
     @MainActor
     static func main() async {
-        let arguments = Array(CommandLine.arguments.dropFirst()).filter { !$0.hasPrefix("-psn_") }
+        let arguments = Array(CommandLine.arguments.dropFirst().drop(while: { $0.hasPrefix("-psn_") }))
         if !arguments.isEmpty {
             exit(await LauncherCommand.run(arguments))
         }
@@ -33,7 +33,8 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
     private var bitwigRunning = false
     private var insertionFailed = false
     private var ready = false
-    private var pendingURL: URL?
+    private var pendingURLs: [URL] = []
+    private var deviceSetTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         bitwigRunning = bitwig != nil
@@ -62,16 +63,15 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
             chooseLibrary()
         }
         ready = true
-        if let pendingURL {
-            self.pendingURL = nil
-            handle(pendingURL)
-        }
+        let urls = pendingURLs
+        pendingURLs.removeAll()
+        for url in urls { handle(url) }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
             if ready { handle(url) }
-            else { pendingURL = url }
+            else { pendingURLs.append(url) }
         }
     }
 
@@ -82,6 +82,12 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         case "toggle":
             if launcher?.isVisible == true { dismissLauncher() }
             else { showLauncher() }
+        case "device":
+            guard let command = DeviceSetCommand(url: url) else {
+                log("Invalid device set URL. Specify track=master, name, and enabled or window.", failed: true)
+                return
+            }
+            setDevice(command)
         default: break
         }
     }
@@ -213,6 +219,19 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         Task {
             guard let reply = await InsertionClient.insert(card: card, position: position, store: store) else { return }
             log("\(card.title) · \(reply.message)", failed: !reply.accepted)
+        }
+    }
+
+    private func setDevice(_ command: DeviceSetCommand) {
+        let previous = deviceSetTask
+        deviceSetTask = Task { [weak self] in
+            await previous?.value
+            do {
+                let reply = try await command.send()
+                self?.log("\(command.name) · \(reply.message)", failed: !reply.accepted)
+            } catch {
+                self?.log("\(command.name) · \(error.localizedDescription)", failed: true)
+            }
         }
     }
 

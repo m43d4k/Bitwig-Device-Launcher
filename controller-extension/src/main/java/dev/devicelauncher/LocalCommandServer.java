@@ -1,0 +1,171 @@
+package dev.devicelauncher;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+
+import dev.devicelauncher.InsertionTestExtension.InsertionResult;
+
+final class LocalCommandServer implements AutoCloseable {
+    static final int PORT = 43187;
+    private static final String INSERT_PATH = "/insert/";
+    private static final String SET_MASTER_PATH = "/device/set/master";
+    private static final String CLIENT_HEADER = "X-Bitwig-Device-Launcher";
+    private static final String POSITION_HEADER = "X-Bitwig-Device-Launcher-Position";
+    private static final String ENABLED_HEADER = "X-Bitwig-Device-Launcher-Enabled";
+    private static final String WINDOW_HEADER = "X-Bitwig-Device-Launcher-Window";
+    private static final int MAX_BODY_BYTES = 1024;
+
+    private record Reply(int status, String message) {}
+
+    private final HttpServer server;
+    private final ArrayBlockingQueue<FutureTask<Reply>> pending = new ArrayBlockingQueue<>(1);
+    private final Function<DeviceInsertion, InsertionResult> insert;
+    private final Function<DeviceSet, MasterDeviceControl.Result> set;
+
+    LocalCommandServer(
+        int port, Function<DeviceInsertion, InsertionResult> insert,
+        Function<DeviceSet, MasterDeviceControl.Result> set
+    ) throws IOException {
+        this.insert = insert;
+        this.set = set;
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 1);
+        server.createContext(INSERT_PATH, this::handleCommand);
+        server.createContext(SET_MASTER_PATH, this::handleCommand);
+        server.start();
+    }
+
+    int port() {
+        return server.getAddress().getPort();
+    }
+
+    // Called from a scheduled controller callback so all Bitwig API calls stay on that thread.
+    void processPendingRequest() {
+        var request = pending.poll();
+        if (request != null) {
+            request.run();
+        }
+    }
+
+    private void handleCommand(HttpExchange exchange) throws IOException {
+        try (exchange) {
+            if (!"POST".equals(exchange.getRequestMethod())) {
+                exchange.getResponseHeaders().set("Allow", "POST");
+                respond(exchange, 405, "error method_not_allowed");
+                return;
+            }
+            if (!"1".equals(exchange.getRequestHeaders().getFirst(CLIENT_HEADER))) {
+                respond(exchange, 403, "error missing_client_header");
+                return;
+            }
+
+            String path = exchange.getRequestURI().getRawPath();
+            boolean insertion = path.startsWith(INSERT_PATH);
+            Callable<Reply> action;
+            try {
+                if (insertion) {
+                    DeviceInsertion command = readInsertion(exchange);
+                    action = () -> insertionReply(insert.apply(command));
+                } else if (SET_MASTER_PATH.equals(path)) {
+                    var headers = exchange.getRequestHeaders();
+                    DeviceSet command = DeviceSet.parse(readBody(exchange, "invalid_device_name"),
+                        headers.getFirst(ENABLED_HEADER), headers.getFirst(WINDOW_HEADER));
+                    action = () -> deviceSetReply(set.apply(command));
+                } else {
+                    respond(exchange, 404, "error unknown_command");
+                    return;
+                }
+            } catch (IllegalArgumentException e) {
+                respond(exchange, 400, "error " + e.getMessage());
+                return;
+            }
+
+            var request = new FutureTask<>(action);
+            if (!pending.offer(request)) {
+                respond(exchange, 503, "error controller_busy");
+                return;
+            }
+
+            try {
+                Reply reply = request.get(2, TimeUnit.SECONDS);
+                respond(exchange, reply.status(), reply.message());
+            } catch (TimeoutException e) {
+                request.cancel(false);
+                respond(exchange, 504, "error controller_timeout result_unknown");
+            } catch (ExecutionException e) {
+                respond(exchange, 500, insertion
+                    ? "error insertion_request_failed" : "error device_set_failed result_unknown");
+            } catch (InterruptedException e) {
+                request.cancel(false);
+                Thread.currentThread().interrupt();
+                respond(exchange, 503, "error controller_interrupted result_unknown");
+            } finally {
+                pending.remove(request);
+            }
+        }
+    }
+
+    private static Reply insertionReply(InsertionResult result) {
+        return switch (result) {
+            case RIGHT -> new Reply(202, "accepted result_unverified position=Right");
+            case END -> new Reply(202, "accepted result_unverified position=End");
+            case NO_TRACK -> new Reply(409, "error no_selected_track");
+            case PINNED -> new Reply(409, "error cursor_pinned");
+        };
+    }
+
+    private static Reply deviceSetReply(MasterDeviceControl.Result result) {
+        return switch (result) {
+            case ACCEPTED -> new Reply(202, "accepted result_unverified");
+            case NOT_FOUND -> new Reply(409, "error device_not_found");
+            case AMBIGUOUS -> new Reply(409, "error ambiguous_device_name");
+            case CHAIN_UNAVAILABLE -> new Reply(503, "error master_chain_unavailable");
+            case CHAIN_TOO_LARGE -> new Reply(409, "error master_chain_too_large");
+        };
+    }
+
+    private static DeviceInsertion readInsertion(HttpExchange exchange) throws IOException {
+        String format = exchange.getRequestURI().getRawPath().substring(INSERT_PATH.length());
+        String position = exchange.getRequestHeaders().getFirst(POSITION_HEADER);
+        if (DeviceInsertion.isNativeId(format)) {
+            return DeviceInsertion.parse("bitwig-native", format, position);
+        }
+        return DeviceInsertion.parse(format, readBody(exchange, "invalid_device_id"), position);
+    }
+
+    private static String readBody(HttpExchange exchange, String invalidBodyError) throws IOException {
+        byte[] body = exchange.getRequestBody().readNBytes(MAX_BODY_BYTES + 1);
+        if (body.length > MAX_BODY_BYTES) {
+            throw new IllegalArgumentException(invalidBodyError);
+        }
+        try {
+            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(body)).toString();
+        } catch (CharacterCodingException e) {
+            throw new IllegalArgumentException(invalidBodyError, e);
+        }
+    }
+
+    private static void respond(HttpExchange exchange, int status, String message) throws IOException {
+        byte[] body = (message + "\n").getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
+        exchange.sendResponseHeaders(status, body.length);
+        exchange.getResponseBody().write(body);
+    }
+
+    @Override
+    public void close() {
+        server.stop(0);
+    }
+}

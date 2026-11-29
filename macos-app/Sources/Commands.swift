@@ -1,15 +1,36 @@
 import AppKit
 
-struct InsertReply {
+struct CommandReply {
     var message: String
     var accepted: Bool
+}
+
+private enum ControllerClient {
+    static let baseURL = URL(string: "http://127.0.0.1:43187/")!
+
+    static func post(
+        to url: URL, body: String, headers: [String: String], accepts: (String) -> Bool
+    ) async throws -> CommandReply {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+        request.httpMethod = "POST"
+        request.setValue("1", forHTTPHeaderField: "X-Bitwig-Device-Launcher")
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
+        request.httpBody = Data(body.utf8)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
+        let accepted = (response as? HTTPURLResponse)?.statusCode == 202 && accepts(text)
+        let message = text.isEmpty ? "The Bitwig extension returned no response text." : text
+        return CommandReply(message: message, accepted: accepted)
+    }
 }
 
 enum InsertionClient {
     static func insert(
         card: DeviceCard, position: InsertPosition, store: LibraryStore,
-        baseURL: URL = URL(string: "http://127.0.0.1:43187/insert/")!
-    ) async -> InsertReply? {
+        baseURL: URL = ControllerClient.baseURL.appendingPathComponent("insert", isDirectory: true)
+    ) async -> CommandReply? {
         do {
             let id = try card.format.canonicalID(card.insertionID)
             let payload: String
@@ -19,24 +40,56 @@ enum InsertionClient {
             } else {
                 payload = id
             }
-            var request = URLRequest(
-                url: baseURL.appendingPathComponent(card.format.rawValue),
-                cachePolicy: .reloadIgnoringLocalCacheData,
-                timeoutInterval: 5
+            return try await ControllerClient.post(
+                to: baseURL.appendingPathComponent(card.format.rawValue), body: payload,
+                headers: ["X-Bitwig-Device-Launcher-Position": position.rawValue],
+                accepts: { $0.hasPrefix("accepted result_unverified position=") }
             )
-            request.httpMethod = "POST"
-            request.setValue("1", forHTTPHeaderField: "X-Bitwig-Device-Launcher")
-            request.setValue(position.rawValue, forHTTPHeaderField: "X-Bitwig-Device-Launcher-Position")
-            request.httpBody = Data(payload.utf8)
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let body = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
-            let status = (response as? HTTPURLResponse)?.statusCode
-            let accepted = status == 202 && body.hasPrefix("accepted result_unverified position=")
-            let message = body.isEmpty ? "The Bitwig extension returned no response text." : body
-            return InsertReply(message: message, accepted: accepted)
         } catch {
-            return InsertReply(message: error.localizedDescription, accepted: false)
+            return CommandReply(message: error.localizedDescription, accepted: false)
         }
+    }
+}
+
+struct DeviceSetCommand {
+    let name: String
+    private let headers: [String: String]
+
+    init?(url: URL) {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme == LauncherCommand.scheme, components.host == "device",
+              components.percentEncodedPath == "/set", components.fragment == nil,
+              components.user == nil, components.password == nil, components.port == nil else { return nil }
+        self.init(options: (components.queryItems ?? []).map { ($0.name, $0.value) })
+    }
+
+    init?(options: [(String, String?)]) {
+        var values: [String: String] = [:]
+        for (option, value) in options {
+            guard ["track", "name", "enabled", "window"].contains(option), let value,
+                  values.updateValue(value, forKey: option) == nil else { return nil }
+        }
+        guard values["track"] == "master", let name = values["name"], !name.isEmpty else { return nil }
+
+        var headers: [String: String] = [:]
+        if let enabled = values["enabled"] {
+            guard ["on", "off"].contains(enabled) else { return nil }
+            headers["X-Bitwig-Device-Launcher-Enabled"] = enabled
+        }
+        if let window = values["window"] {
+            guard ["show", "hide"].contains(window) else { return nil }
+            headers["X-Bitwig-Device-Launcher-Window"] = window
+        }
+        guard !headers.isEmpty else { return nil }
+        self.name = name
+        self.headers = headers
+    }
+
+    func send(baseURL: URL = ControllerClient.baseURL) async throws -> CommandReply {
+        try await ControllerClient.post(
+            to: baseURL.appendingPathComponent("device/set/master"), body: name,
+            headers: headers, accepts: { $0 == "accepted result_unverified" }
+        )
     }
 }
 
@@ -55,6 +108,9 @@ enum LauncherCommand {
                 )
                 return 0
             }
+            if arguments.first == "device" {
+                return try await setDevice(arguments.dropFirst())
+            }
             guard arguments.count == 5, arguments[0] == "insert" else { throw usage }
             let options = [arguments[1], arguments[3]]
             guard Set(options) == Set(["--format", "--device-id"]) else { throw usage }
@@ -69,16 +125,32 @@ enum LauncherCommand {
             guard let reply = await InsertionClient.insert(
                 card: card, position: library.position, store: store
             ) else { return 0 }
-            publish(message: "\(card.title) · \(reply.message)", accepted: reply.accepted)
-            print(reply.message)
-            return reply.accepted ? 0 : 1
+            return report(reply, for: card.title)
         } catch {
-            if arguments.first == "insert" {
+            if let command = arguments.first, ["insert", "device"].contains(command) {
                 publish(message: error.localizedDescription, accepted: false)
             }
             FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
             return 1
         }
+    }
+
+    private static func setDevice(_ arguments: ArraySlice<String>) async throws -> Int32 {
+        guard arguments.first == "set" else { throw usage }
+        var pairs = arguments.dropFirst().makeIterator()
+        var options: [(String, String?)] = []
+        while let flag = pairs.next() {
+            guard flag.hasPrefix("--"), let value = pairs.next() else { throw usage }
+            options.append((String(flag.dropFirst(2)), value))
+        }
+        guard let command = DeviceSetCommand(options: options) else { throw usage }
+        return report(try await command.send(), for: command.name)
+    }
+
+    private static func report(_ reply: CommandReply, for name: String) -> Int32 {
+        publish(message: "\(name) · \(reply.message)", accepted: reply.accepted)
+        print(reply.message)
+        return reply.accepted ? 0 : 1
     }
 
     private static func publish(message: String, accepted: Bool) {
@@ -90,6 +162,10 @@ enum LauncherCommand {
     }
 
     private static var usage: LauncherError {
-        LauncherError("Usage: DeviceLauncher show | toggle | insert --format <bitwig-native|vst3|clap|vst2|bitwig-preset> --device-id <ID or .bwpreset filename>")
+        LauncherError("""
+            Usage: DeviceLauncher show | toggle | insert --format <bitwig-native|vst3|clap|vst2|bitwig-preset> --device-id <ID or .bwpreset filename>
+                   DeviceLauncher device set --track master --name <display name> [--enabled <on|off>] [--window <show|hide>]
+                   Specify at least one of --enabled or --window.
+            """)
     }
 }

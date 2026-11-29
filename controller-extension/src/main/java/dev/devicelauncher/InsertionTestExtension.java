@@ -24,7 +24,7 @@ public final class InsertionTestExtension extends ControllerExtension {
         RIGHT, END, NO_TRACK, PINNED
     }
 
-    private LocalInsertServer server;
+    private LocalCommandServer server;
 
     InsertionTestExtension(InsertionTestDefinition definition, ControllerHost host) {
         super(definition, host);
@@ -50,17 +50,18 @@ public final class InsertionTestExtension extends ControllerExtension {
         settings.getSignalSetting("Test Device", CATEGORY, "Insert EQ+")
             .addSignalObserver(() -> insertDevice(EQ_PLUS, track, device, position.get()));
 
+        var masterDevices = new MasterDeviceControl(host.createMasterTrack(0));
         try {
-            server = new LocalInsertServer(
-                LocalInsertServer.PORT, request -> insertDevice(request, track, device, position.get()));
-            host.println("External insert listening on 127.0.0.1:" + server.port());
+            server = new LocalCommandServer(LocalCommandServer.PORT,
+                request -> insertDevice(request, track, device, position.get()), masterDevices::set);
+            host.println("External commands listening on 127.0.0.1:" + server.port());
             scheduleRequests(server);
         } catch (IOException e) {
-            report("External insert unavailable on 127.0.0.1:" + LocalInsertServer.PORT + " | " + e.getMessage());
+            report("External commands unavailable on 127.0.0.1:" + LocalCommandServer.PORT + " | " + e.getMessage());
         }
     }
 
-    private void scheduleRequests(LocalInsertServer activeServer) {
+    private void scheduleRequests(LocalCommandServer activeServer) {
         getHost().scheduleTask(() -> {
             if (server == activeServer) {
                 activeServer.processPendingRequest();

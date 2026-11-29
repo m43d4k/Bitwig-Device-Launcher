@@ -20,7 +20,7 @@ public final class InsertionTestDefinition extends ControllerExtensionDefinition
 
     @Override
     public String getVersion() {
-        return "0.3.0";
+        return "0.4.0";
     }
 
     @Override
