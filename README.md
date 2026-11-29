@@ -114,7 +114,15 @@ open -g 'bitwig-device-launcher://toggle'
 open -g 'bitwig-device-launcher://insert?format=vst3&device-id=YOUR_VST3_DEVICE_ID'
 ```
 
-`format` には `bitwig-native`、`vst3`、`clap`、`vst2`、`bitwig-preset` を指定できる。プリセットの場合は `device-id` に拡張子込みのファイル名を指定する。
+`format` には `bitwig-native`、`vst3`、`clap`、`vst2`、`bitwig-preset` を指定できる。
+
+Bitwig Nativeの `device-id` は、16進数を `8-4-4-4-12` 桁にハイフンで区切ったUUID。例のUUIDを、カードに登録した `Device ID` に置き換える。
+
+```bash
+open -g 'bitwig-device-launcher://insert?format=bitwig-native&device-id=12345678-1234-1234-1234-123456789abc'
+```
+
+プリセットの場合は `device-id` に拡張子込みのファイル名を指定する。
 
 ```bash
 open -g 'bitwig-device-launcher://insert?format=bitwig-preset&device-id=Warm%20Pad.bwpreset'
