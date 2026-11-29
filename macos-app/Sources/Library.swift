@@ -50,7 +50,16 @@ enum DeviceFormat: String, CaseIterable, Codable {
                 throw LauncherError("Enter the VST2 device ID as a 32-bit decimal number.")
             }
             return String(Int32(truncatingIfNeeded: id))
-        case .vst3, .clap:
+        case .clap:
+            guard value.hasPrefix("clap:") else { return value }
+            let parts = value.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+            guard parts.count == 3 else { return value }
+            let id = String(parts[1])
+            guard !id.trimmingCharacters(in: .whitespaces).isEmpty else {
+                throw LauncherError("Invalid CLAP device ID.")
+            }
+            return id
+        case .vst3:
             return value
         case .preset:
             guard value.hasSuffix(".bwpreset"), value != ".bwpreset", !value.contains("/") else {

@@ -161,7 +161,7 @@ My Library/Device Launcher
 
 取得したIDをカードの登録時に使用する。
 
-CLAPの場合、例えば `clap:com.u-he.Hive:2.1.2` とコピーされたら、`com.u-he.Hive` の部分を使用する。
+CLAPの場合は、`clap:com.u-he.Hive:2.1.2` のようにコピーした文字列をそのまま `Device ID` に貼り付けられる。`com.u-he.Hive` のようにプラグインIDだけを入力することもできる。
 
 ## 開発
 
