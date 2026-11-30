@@ -274,17 +274,23 @@ final class ChainControl {
             return;
         }
         if (!sourceSubscribed) {
-            // Let the previous bank attachment clear before requesting a fresh list.
-            if (!sourceFirstDeviceExists.get()) {
-                source.subscribe();
-                sourceSubscribed = true;
-            }
+            subscribeToSourceWhenDetached();
             return;
         }
-        if (!sourceFirstDeviceExists.get()) {
-            return;
+        if (sourceFirstDeviceExists.get()) {
+            captureStart(pinning);
         }
+    }
 
+    private void subscribeToSourceWhenDetached() {
+        // Let the previous bank attachment clear before requesting a fresh list.
+        if (!sourceFirstDeviceExists.get()) {
+            source.subscribe();
+            sourceSubscribed = true;
+        }
+    }
+
+    private void captureStart(Pinning pinning) {
         int count = source.itemCount().get();
         if (count > MAX_DEVICES) {
             finish(pinning, Reply.conflict("chain_range_unavailable"));

@@ -3,7 +3,6 @@ package dev.devicelauncher;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
-import java.util.function.Supplier;
 
 import com.bitwig.extension.controller.api.ControllerHost;
 import com.bitwig.extension.controller.api.Device;
@@ -43,7 +42,7 @@ final class MasterDeviceControl {
         master.exists().addValueObserver(exists -> {
             if (!exists) {
                 if (pending != null) {
-                    finish(pending, () -> Result.CHAIN_UNAVAILABLE);
+                    complete(pending, Result.CHAIN_UNAVAILABLE);
                 } else {
                     unsubscribe();
                 }
@@ -76,10 +75,10 @@ final class MasterDeviceControl {
             new CompletableFuture<>());
         pending = request;
         try {
-            host.scheduleTask(() -> finish(request, () -> Result.CHAIN_UNAVAILABLE), SNAPSHOT_TIMEOUT_MS);
+            host.scheduleTask(() -> complete(request, Result.CHAIN_UNAVAILABLE), SNAPSHOT_TIMEOUT_MS);
             subscribeWhenDetached();
         } catch (RuntimeException e) {
-            finish(request, () -> { throw e; });
+            fail(request, e);
         }
         return request.reply();
     }
@@ -108,36 +107,49 @@ final class MasterDeviceControl {
             if (request == null) {
                 host.errorln("Could not release the master device bank: " + e);
             } else {
-                finish(request, () -> { throw e; });
+                fail(request, e);
             }
         }
     }
 
     private void readSnapshot(Request request) {
-        if (pending == request && devices.exists().get()) {
-            finish(request, () -> !master.exists().get() || System.nanoTime() - request.deadline() >= 0
-                ? Result.CHAIN_UNAVAILABLE : applyToMatchingPlugin(request));
+        if (pending != request || !devices.exists().get()) {
+            return;
+        }
+        try {
+            Result result = !master.exists().get() || System.nanoTime() - request.deadline() >= 0
+                ? Result.CHAIN_UNAVAILABLE : applyToMatchingPlugin(request);
+            complete(request, result);
+        } catch (RuntimeException e) {
+            fail(request, e);
         }
     }
 
-    private void finish(Request request, Supplier<Result> resolve) {
+    private void complete(Request request, Result result) {
+        finish(request, () -> request.reply().complete(result));
+    }
+
+    private void fail(Request request, RuntimeException failure) {
+        finish(request, () -> request.reply().completeExceptionally(failure));
+    }
+
+    private void finish(Request request, Runnable reply) {
         if (pending != request) {
             return;
         }
         pending = null;
         try {
-            Result result;
-            try {
-                result = resolve.get();
-            } finally {
-                // Drain a late attach before detaching, so its notification cannot satisfy a later request.
-                if (devices.exists().get() || !master.exists().get()) {
-                    unsubscribe();
-                }
-            }
-            request.reply().complete(result);
+            releaseSettledSubscription();
+            reply.run();
         } catch (RuntimeException e) {
             request.reply().completeExceptionally(e);
+        }
+    }
+
+    private void releaseSettledSubscription() {
+        // Drain a late attach before detaching, so its notification cannot satisfy a later request.
+        if (devices.exists().get() || !master.exists().get()) {
+            unsubscribe();
         }
     }
 
