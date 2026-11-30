@@ -54,7 +54,7 @@ final class ChainControl {
 
     private record Start(int first, List<DeviceState> original) {}
 
-    private record Pinning(Start start, CompletableFuture<Reply> reply, long deadline) implements Running {}
+    private record Pinning(CompletableFuture<Reply> reply, long deadline) implements Running {}
 
     private record Waiting(Start start, long deadline) implements State {}
 
@@ -102,12 +102,12 @@ final class ChainControl {
     private final PinnableCursorDevice anchor;
     private final PinnableCursorDevice container;
     private final DeviceBank source;
+    private final BooleanValue sourceFirstDeviceExists;
     private final DeviceBank outer;
     private final DeviceBank inner;
     private final DeviceBank nativeChains;
     private final DeviceSlot slot;
     private final BooleanValue nativeContainer;
-    private final BooleanValue selectionAtAnchor;
     private final BooleanValue sameSourceChain;
     private final List<BooleanValue> selectionAtSourcePosition;
     private final List<BooleanValue> anchorAtSourcePosition;
@@ -117,6 +117,7 @@ final class ChainControl {
     private final List<Subscribable> groupingSubscriptions = new ArrayList<>();
 
     private State state = Idle.INSTANCE;
+    private boolean sourceSubscribed;
     private int subscribedGroupingCount;
 
     ChainControl(ControllerHost host, CursorTrack track, PinnableCursorDevice selection) {
@@ -131,8 +132,6 @@ final class ChainControl {
         anchor.isPinned().markInterested();
         observeWhileGrouping(container.exists());
         observeWhileGrouping(container.isPinned());
-        selectionAtAnchor = selection.createEqualsValue(anchor);
-        selectionAtAnchor.markInterested();
         sameSourceChain = selection.deviceChain().createEqualsValue(anchor.deviceChain());
         sameSourceChain.markInterested();
 
@@ -157,6 +156,10 @@ final class ChainControl {
             containerIsNativeChain = observeIdentity(container, nativeChains, this::observeWhileGrouping);
         }
         observe(source);
+        sourceFirstDeviceExists = source.getItemAt(0).exists();
+        if (source.isSubscribed()) {
+            source.unsubscribe();
+        }
         observe(outer);
         observe(inner);
         // Pausing each bank detaches its device list and all of its item targets.
@@ -194,24 +197,19 @@ final class ChainControl {
             return CompletableFuture.completedFuture(Reply.conflict("cursor_pinned"));
         }
 
-        int position = matchingPosition(selectionAtSourcePosition, source.itemCount().get());
         if (state instanceof Waiting waiting) {
+            int position = matchingPosition(selectionAtSourcePosition, source.itemCount().get());
             return beginGrouping(waiting.start(), position);
         }
-        return beginPinning(position);
+        return beginPinning();
     }
 
-    private CompletableFuture<Reply> beginPinning(int position) {
-        if (!selectionAtAnchor.get()) {
-            return CompletableFuture.completedFuture(Reply.conflict("chain_selection_unavailable"));
-        }
-        List<DeviceState> devices = snapshot(source);
-        if (devices == null || position < 0 || position >= devices.size() || devices.size() > MAX_DEVICES) {
-            return CompletableFuture.completedFuture(Reply.conflict("chain_range_unavailable"));
-        }
-        var pinning = new Pinning(new Start(position, devices), new CompletableFuture<>(),
-            System.nanoTime() + STAGE_TIMEOUT_NANOS);
-        return begin(pinning, () -> anchor.isPinned().set(true));
+    private CompletableFuture<Reply> beginPinning() {
+        var pinning = new Pinning(new CompletableFuture<>(), System.nanoTime() + STAGE_TIMEOUT_NANOS);
+        return begin(pinning, () -> {
+            anchor.selectDevice(selection);
+            anchor.isPinned().set(true);
+        });
     }
 
     private CompletableFuture<Reply> beginGrouping(Start start, int position) {
@@ -268,16 +266,37 @@ final class ChainControl {
     }
 
     private void checkAnchor(Pinning pinning, boolean timedOut) {
-        Start start = pinning.start();
-        int first = start.first();
-        if (anchor.isPinned().get() && anchor.exists().get() && anchorAtSourcePosition.get(first).get()
-            && selectionAtAnchor.get() && start.original().equals(snapshot(source))) {
-            var waiting = new Waiting(start, System.nanoTime() + WAIT_TIMEOUT_NANOS);
+        if (timedOut) {
+            finish(pinning, Reply.conflict("chain_start_unavailable"));
+            return;
+        }
+        if (!anchor.isPinned().get() || !anchor.exists().get()) {
+            return;
+        }
+        if (!sourceSubscribed) {
+            // Let the previous bank attachment clear before requesting a fresh list.
+            if (!sourceFirstDeviceExists.get()) {
+                source.subscribe();
+                sourceSubscribed = true;
+            }
+            return;
+        }
+        if (!sourceFirstDeviceExists.get()) {
+            return;
+        }
+
+        int count = source.itemCount().get();
+        if (count > MAX_DEVICES) {
+            finish(pinning, Reply.conflict("chain_range_unavailable"));
+            return;
+        }
+        int first = matchingPosition(anchorAtSourcePosition, count);
+        List<DeviceState> devices = first < 0 ? null : snapshot(source);
+        if (devices != null && first < devices.size()) {
+            var waiting = new Waiting(new Start(first, devices), System.nanoTime() + WAIT_TIMEOUT_NANOS);
             state = waiting;
             scheduleExpiry(waiting);
             pinning.reply().complete(waitingReply(waiting));
-        } else if (timedOut) {
-            finish(pinning, Reply.conflict("chain_start_unavailable"));
         }
     }
 
@@ -429,11 +448,18 @@ final class ChainControl {
     private void reset() {
         state = Idle.INSTANCE;
         try {
-            anchor.isPinned().set(false);
-            container.isPinned().set(false);
+            if (sourceSubscribed) {
+                source.unsubscribe();
+                sourceSubscribed = false;
+            }
         } finally {
-            while (subscribedGroupingCount > 0) {
-                groupingSubscriptions.get(--subscribedGroupingCount).unsubscribe();
+            try {
+                anchor.isPinned().set(false);
+                container.isPinned().set(false);
+            } finally {
+                while (subscribedGroupingCount > 0) {
+                    groupingSubscriptions.get(--subscribedGroupingCount).unsubscribe();
+                }
             }
         }
     }
