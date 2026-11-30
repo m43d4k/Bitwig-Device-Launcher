@@ -3,15 +3,25 @@ import AppKit
 struct CommandReply {
     var message: String
     var accepted: Bool
-    var chainWaitingMillis: Int? = nil
 }
 
 private enum ControllerClient {
     static let baseURL = URL(string: "http://127.0.0.1:43187/")!
 
-    static func post(
-        to url: URL, body: String, headers: [String: String], accepts: (String) -> Bool
-    ) async throws -> CommandReply {
+    struct Response {
+        let text: String
+        let http: HTTPURLResponse?
+
+        var message: String {
+            text.isEmpty ? "The Bitwig extension returned no response text." : text
+        }
+
+        func reply(accepting accepts: (String) -> Bool) -> CommandReply {
+            CommandReply(message: message, accepted: http?.statusCode == 202 && accepts(text))
+        }
+    }
+
+    static func post(to url: URL, body: String, headers: [String: String]) async throws -> Response {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
         request.httpMethod = "POST"
         request.setValue("1", forHTTPHeaderField: "X-Bitwig-Device-Launcher")
@@ -21,11 +31,7 @@ private enum ControllerClient {
         request.httpBody = Data(body.utf8)
         let (data, response) = try await URLSession.shared.data(for: request)
         let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
-        let http = response as? HTTPURLResponse
-        let accepted = http?.statusCode == 202 && accepts(text)
-        let waitingMillis = http?.value(forHTTPHeaderField: "X-Bitwig-Device-Launcher-Chain-Wait-Ms").flatMap(Int.init)
-        let message = text.isEmpty ? "The Bitwig extension returned no response text." : text
-        return CommandReply(message: message, accepted: accepted, chainWaitingMillis: waitingMillis)
+        return Response(text: text, http: response as? HTTPURLResponse)
     }
 }
 
@@ -33,21 +39,20 @@ enum InsertionClient {
     static func insert(
         card: DeviceCard, position: InsertPosition, store: LibraryStore,
         baseURL: URL = ControllerClient.baseURL.appendingPathComponent("insert", isDirectory: true)
-    ) async -> CommandReply? {
+    ) async -> CommandReply {
         do {
             let id = try card.format.canonicalID(card.insertionID)
             let payload: String
             if card.format == .preset {
-                guard let file = try store.presetURL(named: id) else { return nil }
-                payload = file.path
+                payload = try store.presetURL(named: id).path
             } else {
                 payload = id
             }
-            return try await ControllerClient.post(
+            let response = try await ControllerClient.post(
                 to: baseURL.appendingPathComponent(card.format.rawValue), body: payload,
-                headers: ["X-Bitwig-Device-Launcher-Position": position.rawValue],
-                accepts: { $0.hasPrefix("accepted result_unverified position=") }
+                headers: ["X-Bitwig-Device-Launcher-Position": position.rawValue]
             )
+            return response.reply { $0.hasPrefix("accepted result_unverified position=") }
         } catch {
             return CommandReply(message: error.localizedDescription, accepted: false)
         }
@@ -124,10 +129,11 @@ struct DeviceCommand {
     }
 
     func send(baseURL: URL = ControllerClient.baseURL) async throws -> CommandReply {
-        try await ControllerClient.post(
+        let response = try await ControllerClient.post(
             to: baseURL.appendingPathComponent("device/\(action.rawValue)/master"), body: name,
-            headers: headers, accepts: { $0 == "accepted result_unverified" }
+            headers: headers
         )
+        return response.reply { $0 == "accepted result_unverified" }
     }
 }
 
@@ -137,7 +143,27 @@ enum ChainCommand: String {
     case status = "chain/status"
 
     static let activityName = "Chain"
-    static let waitingPrefix = "accepted chain_waiting "
+
+    struct Waiting {
+        let startName: String
+        let remainingMillis: Int?
+    }
+
+    enum State {
+        case waiting(Waiting)
+        case completed
+        case cancelled
+        case idle
+    }
+
+    struct Reply {
+        let message: String
+        let state: State?
+
+        var result: CommandReply {
+            CommandReply(message: message, accepted: state != nil)
+        }
+    }
 
     init?(url: URL) {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -149,18 +175,32 @@ enum ChainCommand: String {
         self = command
     }
 
-    func send(baseURL: URL = ControllerClient.baseURL) async throws -> CommandReply {
-        try await ControllerClient.post(
+    func send(baseURL: URL = ControllerClient.baseURL) async throws -> Reply {
+        let response = try await ControllerClient.post(
             to: baseURL.appendingPathComponent("device/\(rawValue)"), body: "", headers: [:]
-        ) { message in
-            switch self {
-            case .advance:
-                return message.hasPrefix(Self.waitingPrefix) || message.hasPrefix("accepted chain_completed count=")
-            case .cancel:
-                return message == "accepted chain_cancelled"
-            case .status:
-                return message == "accepted chain_idle" || message.hasPrefix(Self.waitingPrefix)
-            }
+        )
+        return Reply(message: response.message, state: state(from: response))
+    }
+
+    private func state(from response: ControllerClient.Response) -> State? {
+        guard let http = response.http, http.statusCode == 202 else { return nil }
+        let text = response.text
+        switch self {
+        case .advance where text.hasPrefix("accepted chain_completed count="):
+            return .completed
+        case .cancel where text == "accepted chain_cancelled":
+            return .cancelled
+        case .status where text == "accepted chain_idle":
+            return .idle
+        case .advance, .status:
+            let waitingPrefix = "accepted chain_waiting "
+            guard text.hasPrefix(waitingPrefix) else { return nil }
+            let startName = String(text.dropFirst(waitingPrefix.count))
+            let remainingMillis = http.value(forHTTPHeaderField: "X-Bitwig-Device-Launcher-Chain-Wait-Ms")
+                .flatMap(Int.init)
+            return .waiting(Waiting(startName: startName, remainingMillis: remainingMillis))
+        case .cancel:
+            return nil
         }
     }
 }
@@ -194,9 +234,9 @@ enum LauncherCommand {
             }
             let library = try store.load()
             let card = try library.registeredCard(format: command.format, id: command.id)
-            guard let reply = await InsertionClient.insert(
+            let reply = await InsertionClient.insert(
                 card: card, position: library.position, store: store
-            ) else { return 0 }
+            )
             return report(reply, for: card.title)
         } catch {
             if let command = arguments.first, ["insert", "device"].contains(command) {
@@ -217,10 +257,10 @@ enum LauncherCommand {
             }
             do {
                 let reply = try await command.send()
-                if reply.accepted, reply.message.hasPrefix(ChainCommand.waitingPrefix) {
+                if case .waiting? = reply.state {
                     try await openChainDisplay()
                 }
-                return report(reply, for: ChainCommand.activityName)
+                return report(reply.result, for: ChainCommand.activityName)
             } catch {
                 return report(CommandReply(message: error.localizedDescription, accepted: false),
                               for: ChainCommand.activityName)

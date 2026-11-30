@@ -167,7 +167,7 @@ struct LibraryStore {
         }
     }
 
-    func presetURL(named filename: String) throws -> URL? {
+    func presetURL(named filename: String) throws -> URL {
         var searchError: Error?
         guard let files = FileManager.default.enumerator(
             at: myLibrary, includingPropertiesForKeys: [.isRegularFileKey],
@@ -182,10 +182,11 @@ struct LibraryStore {
         var match: URL?
         for case let file as URL in files where file.lastPathComponent == filename {
             guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
-            guard match == nil else { return nil }
+            guard match == nil else { throw LauncherError("Multiple presets named “\(filename)” were found.") }
             match = file
         }
         if let searchError { throw searchError }
+        guard let match else { throw LauncherError("Preset “\(filename)” was not found.") }
         return match
     }
 

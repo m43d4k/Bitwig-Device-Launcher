@@ -38,6 +38,19 @@ final class LocalCommandServer implements AutoCloseable {
         }
     }
 
+    @FunctionalInterface
+    private interface RequestReader {
+        Callable<CompletableFuture<Reply>> read(HttpExchange exchange) throws IOException;
+    }
+
+    private record Route(
+        RequestReader reader, long dispatchTimeoutMillis, long replyTimeoutMillis, String exceptionMessage
+    ) {
+        static Route immediate(RequestReader read, String exceptionMessage) {
+            return new Route(read, 2_000, 0, exceptionMessage);
+        }
+    }
+
     private final HttpServer server;
     private final ArrayBlockingQueue<FutureTask<CompletableFuture<Reply>>> pending = new ArrayBlockingQueue<>(1);
     private final Function<DeviceInsertion, InsertionResult> insert;
@@ -86,79 +99,88 @@ final class LocalCommandServer implements AutoCloseable {
                 return;
             }
 
-            String path = exchange.getRequestURI().getRawPath();
-            boolean insertion = path.startsWith(INSERT_PATH);
-            ChainControl.Command chainCommand = switch (path) {
-                case CHAIN_PATH -> ChainControl.Command.ADVANCE;
-                case CHAIN_PATH + "/cancel" -> ChainControl.Command.CANCEL;
-                case CHAIN_PATH + "/status" -> ChainControl.Command.STATUS;
-                default -> null;
-            };
+            Route route = routeFor(exchange.getRequestURI().getRawPath());
+            if (route == null) {
+                respond(exchange, 404, "error unknown_command");
+                return;
+            }
             Callable<CompletableFuture<Reply>> action;
             try {
-                if (chainCommand != null) {
-                    if (!readBody(exchange, "unexpected_chain_body").isEmpty()) {
-                        throw new IllegalArgumentException("unexpected_chain_body");
-                    }
-                    action = () -> chain.request(chainCommand)
-                        .thenApply(reply -> new Reply(reply.status(), reply.message(), reply.waitingMillis()));
-                } else if (insertion) {
-                    DeviceInsertion command = readInsertion(exchange);
-                    action = () -> CompletableFuture.completedFuture(insertionReply(insert.apply(command)));
-                } else if (SET_MASTER_PATH.equals(path)) {
-                    var headers = exchange.getRequestHeaders();
-                    DeviceSet command = DeviceSet.parse(readBody(exchange, "invalid_device_name"),
-                        headers.getFirst(ENABLED_HEADER), headers.getFirst(WINDOW_HEADER));
-                    action = () -> CompletableFuture.completedFuture(deviceReply(set.apply(command)));
-                } else if (TOGGLE_MASTER_PATH.equals(path)) {
-                    var headers = exchange.getRequestHeaders();
-                    if (headers.containsKey(ENABLED_HEADER) || headers.containsKey(WINDOW_HEADER)) {
-                        throw new IllegalArgumentException("unexpected_device_state");
-                    }
-                    String name = readBody(exchange, "invalid_device_name");
-                    DeviceSet.validateName(name);
-                    action = () -> CompletableFuture.completedFuture(deviceReply(toggle.apply(name)));
-                } else {
-                    respond(exchange, 404, "error unknown_command");
-                    return;
-                }
+                action = route.reader().read(exchange);
             } catch (IllegalArgumentException e) {
                 respond(exchange, 400, "error " + e.getMessage());
                 return;
             }
+            dispatch(exchange, route, action);
+        }
+    }
 
-            var request = new FutureTask<>(action);
-            if (!pending.offer(request)) {
-                respond(exchange, 503, "error controller_busy");
-                return;
-            }
-
-            try {
-                CompletableFuture<Reply> response = request.get(chainCommand == null ? 2 : 1, TimeUnit.SECONDS);
-                Reply reply = response.get(chainCommand == null ? 0 : 3500, TimeUnit.MILLISECONDS);
-                if (reply.waitingMillis() > 0) {
-                    exchange.getResponseHeaders().set(CHAIN_WAIT_HEADER, Long.toString(reply.waitingMillis()));
+    private Route routeFor(String path) {
+        if (path.startsWith(INSERT_PATH)) {
+            return Route.immediate(exchange -> {
+                DeviceInsertion command = readInsertion(exchange);
+                return () -> CompletableFuture.completedFuture(insertionReply(insert.apply(command)));
+            }, "error insertion_request_failed");
+        }
+        return switch (path) {
+            case CHAIN_PATH -> chainRoute(ChainControl.Command.ADVANCE);
+            case CHAIN_PATH + "/cancel" -> chainRoute(ChainControl.Command.CANCEL);
+            case CHAIN_PATH + "/status" -> chainRoute(ChainControl.Command.STATUS);
+            case SET_MASTER_PATH -> Route.immediate(exchange -> {
+                var headers = exchange.getRequestHeaders();
+                DeviceSet command = DeviceSet.parse(readBody(exchange, "invalid_device_name"),
+                    headers.getFirst(ENABLED_HEADER), headers.getFirst(WINDOW_HEADER));
+                return () -> CompletableFuture.completedFuture(deviceReply(set.apply(command)));
+            }, "error device_set_failed result_unknown");
+            case TOGGLE_MASTER_PATH -> Route.immediate(exchange -> {
+                var headers = exchange.getRequestHeaders();
+                if (headers.containsKey(ENABLED_HEADER) || headers.containsKey(WINDOW_HEADER)) {
+                    throw new IllegalArgumentException("unexpected_device_state");
                 }
-                respond(exchange, reply.status(), reply.message());
-            } catch (TimeoutException e) {
-                request.cancel(false);
-                respond(exchange, 504, "error controller_timeout result_unknown");
-            } catch (ExecutionException e) {
-                String message = switch (path) {
-                    case SET_MASTER_PATH -> "error device_set_failed result_unknown";
-                    case TOGGLE_MASTER_PATH -> "error device_toggle_failed result_unknown";
-                    case CHAIN_PATH, CHAIN_PATH + "/cancel", CHAIN_PATH + "/status" ->
-                        "error chain_command_failed result_unknown";
-                    default -> "error insertion_request_failed";
-                };
-                respond(exchange, 500, message);
-            } catch (InterruptedException e) {
-                request.cancel(false);
-                Thread.currentThread().interrupt();
-                respond(exchange, 503, "error controller_interrupted result_unknown");
-            } finally {
-                pending.remove(request);
+                String name = readBody(exchange, "invalid_device_name");
+                DeviceSet.validateName(name);
+                return () -> CompletableFuture.completedFuture(deviceReply(toggle.apply(name)));
+            }, "error device_toggle_failed result_unknown");
+            default -> null;
+        };
+    }
+
+    private Route chainRoute(ChainControl.Command command) {
+        return new Route(exchange -> {
+            if (!readBody(exchange, "unexpected_chain_body").isEmpty()) {
+                throw new IllegalArgumentException("unexpected_chain_body");
             }
+            return () -> chain.request(command)
+                .thenApply(reply -> new Reply(reply.status(), reply.message(), reply.waitingMillis()));
+        }, 1_000, 3_500, "error chain_command_failed result_unknown");
+    }
+
+    private void dispatch(HttpExchange exchange, Route route, Callable<CompletableFuture<Reply>> action)
+        throws IOException {
+        var request = new FutureTask<>(action);
+        if (!pending.offer(request)) {
+            respond(exchange, 503, "error controller_busy");
+            return;
+        }
+
+        try {
+            CompletableFuture<Reply> response = request.get(route.dispatchTimeoutMillis(), TimeUnit.MILLISECONDS);
+            Reply reply = response.get(route.replyTimeoutMillis(), TimeUnit.MILLISECONDS);
+            if (reply.waitingMillis() > 0) {
+                exchange.getResponseHeaders().set(CHAIN_WAIT_HEADER, Long.toString(reply.waitingMillis()));
+            }
+            respond(exchange, reply.status(), reply.message());
+        } catch (TimeoutException e) {
+            request.cancel(false);
+            respond(exchange, 504, "error controller_timeout result_unknown");
+        } catch (ExecutionException e) {
+            respond(exchange, 500, route.exceptionMessage());
+        } catch (InterruptedException e) {
+            request.cancel(false);
+            Thread.currentThread().interrupt();
+            respond(exchange, 503, "error controller_interrupted result_unknown");
+        } finally {
+            pending.remove(request);
         }
     }
 

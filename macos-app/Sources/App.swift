@@ -251,7 +251,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         let position = library.position
         if dismissingLauncher { dismissLauncher() }
         Task {
-            guard let reply = await InsertionClient.insert(card: card, position: position, store: store) else { return }
+            let reply = await InsertionClient.insert(card: card, position: position, store: store)
             log("\(card.title) · \(reply.message)", failed: !reply.accepted)
         }
     }
@@ -274,7 +274,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         deviceCommandTask = Task { [weak self] in
             await previous?.value
             do {
-                let reply = try await command.send()
+                let reply = try await command.send().result
                 self?.log("\(ChainCommand.activityName) · \(reply.message)", failed: !reply.accepted)
             } catch {
                 self?.log("\(ChainCommand.activityName) · \(error.localizedDescription)", failed: true)
@@ -294,14 +294,14 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
             while !Task.isCancelled {
                 let reply = try? await ChainCommand.status.send()
                 guard !Task.isCancelled, let self else { return }
-                guard let reply, reply.accepted, reply.message.hasPrefix(ChainCommand.waitingPrefix) else {
+                guard case let .waiting(waiting)? = reply?.state else {
                     self.chainStartName = nil
                     self.chainSecondsRemaining = nil
                     self.updateChainWaitingPanel()
                     return
                 }
-                self.chainStartName = String(reply.message.dropFirst(ChainCommand.waitingPrefix.count))
-                let millis = reply.chainWaitingMillis
+                self.chainStartName = waiting.startName
+                let millis = waiting.remainingMillis
                 let countdown = millis.flatMap { (1...3_000).contains($0) ? $0 : nil }
                 self.chainSecondsRemaining = countdown.map { ($0 + 999) / 1_000 }
                 self.updateChainWaitingPanel()

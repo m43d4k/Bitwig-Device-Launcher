@@ -39,7 +39,56 @@ final class ChainControl {
         }
     }
 
-    private enum Stage { PINNING, INSERTING, SELECTING_CONTAINER, FINDING_SLOT, MOVING, REMOVING_EMPTY_CHAIN }
+    private sealed interface State permits Idle, Running, Waiting {}
+
+    private enum Idle implements State { INSTANCE }
+
+    private sealed interface Running extends State permits Pinning, Grouping {
+        CompletableFuture<Reply> reply();
+        long deadline();
+    }
+
+    private record Start(int first, List<DeviceState> original) {}
+
+    private record Pinning(Start start, CompletableFuture<Reply> reply, long deadline) implements Running {}
+
+    private record Waiting(Start start, long deadline) implements State {}
+
+    private enum Stage { INSERTING, SELECTING_CONTAINER, FINDING_SLOT, MOVING, REMOVING_EMPTY_CHAIN }
+
+    private record ExpectedMove(List<DeviceState> inner, List<DeviceState> outer) {}
+
+    private static final class Grouping implements Running {
+        private final Start start;
+        private final int last;
+        private final CompletableFuture<Reply> reply = new CompletableFuture<>();
+        private Stage stage;
+        private long deadline;
+        private List<DeviceState> inserted;
+        private ExpectedMove expectedMove;
+        private String destinationFailure;
+
+        Grouping(Start start, int last) {
+            this.start = start;
+            this.last = last;
+            enter(Stage.INSERTING);
+        }
+
+        void enter(Stage next) {
+            stage = next;
+            deadline = System.nanoTime() + STAGE_TIMEOUT_NANOS;
+        }
+
+        @Override
+        public CompletableFuture<Reply> reply() {
+            return reply;
+        }
+
+        @Override
+        public long deadline() {
+            return deadline;
+        }
+    }
 
     private record DeviceState(String name, String type, boolean plugin) {}
 
@@ -62,18 +111,7 @@ final class ChainControl {
     private final List<BooleanValue> containerAtOuterPosition;
     private final List<BooleanValue> containerIsNativeChain;
 
-    private Stage stage;
-    private CompletableFuture<Reply> inFlight;
-    private long deadline;
-    private long waitingDeadline;
-    private List<DeviceState> original;
-    private List<DeviceState> inserted;
-    private List<DeviceState> moved;
-    private List<DeviceState> remaining;
-    private int first;
-    private int last;
-    private DeviceState containerState;
-    private String destinationFailure;
+    private State state = Idle.INSTANCE;
 
     ChainControl(ControllerHost host, CursorTrack track, PinnableCursorDevice selection) {
         this.host = host;
@@ -121,7 +159,7 @@ final class ChainControl {
     }
 
     CompletableFuture<Reply> request(Command command) {
-        if (inFlight != null) {
+        if (state instanceof Running) {
             return CompletableFuture.completedFuture(Reply.conflict("chain_command_in_progress"));
         }
         if (command == Command.CANCEL) {
@@ -129,15 +167,15 @@ final class ChainControl {
             return CompletableFuture.completedFuture(Reply.state("chain_cancelled"));
         }
         expireWaiting();
-        if (original != null && (!anchor.exists().get() || !anchor.isPinned().get()
-            || !anchorAtSourcePosition.get(first).get() || !original.equals(snapshot(source)))) {
+        if (state instanceof Waiting waiting && !startStillValid(waiting.start())) {
             reset();
             if (command == Command.ADVANCE) {
                 return CompletableFuture.completedFuture(Reply.conflict("chain_start_changed"));
             }
         }
         if (command == Command.STATUS) {
-            return CompletableFuture.completedFuture(original == null ? Reply.state("chain_idle") : waiting());
+            return CompletableFuture.completedFuture(
+                state instanceof Waiting waiting ? waitingReply(waiting) : Reply.state("chain_idle"));
         }
         if (!track.exists().get() || !selection.exists().get()) {
             return CompletableFuture.completedFuture(Reply.conflict("no_selected_device"));
@@ -147,146 +185,167 @@ final class ChainControl {
         }
 
         int position = matchingPosition(selectionAtSourcePosition, source.itemCount().get());
-        if (original == null) {
-            if (!selectionAtAnchor.get()) {
-                return CompletableFuture.completedFuture(Reply.conflict("chain_selection_unavailable"));
-            }
-            List<DeviceState> devices = snapshot(source);
-            if (devices == null || position < 0 || position >= devices.size() || devices.size() > MAX_DEVICES) {
-                return CompletableFuture.completedFuture(Reply.conflict("chain_range_unavailable"));
-            }
-            first = position;
-            original = devices;
-            return startStage(Stage.PINNING, () -> anchor.isPinned().set(true));
+        if (state instanceof Waiting waiting) {
+            return beginGrouping(waiting.start(), position);
         }
+        return beginPinning(position);
+    }
 
+    private CompletableFuture<Reply> beginPinning(int position) {
+        if (!selectionAtAnchor.get()) {
+            return CompletableFuture.completedFuture(Reply.conflict("chain_selection_unavailable"));
+        }
+        List<DeviceState> devices = snapshot(source);
+        if (devices == null || position < 0 || position >= devices.size() || devices.size() > MAX_DEVICES) {
+            return CompletableFuture.completedFuture(Reply.conflict("chain_range_unavailable"));
+        }
+        var pinning = new Pinning(new Start(position, devices), new CompletableFuture<>(),
+            System.nanoTime() + STAGE_TIMEOUT_NANOS);
+        return begin(pinning, () -> anchor.isPinned().set(true));
+    }
+
+    private CompletableFuture<Reply> beginGrouping(Start start, int position) {
         if (!sameSourceChain.get()) {
             return CompletableFuture.completedFuture(Reply.conflict("chain_end_in_different_chain"));
         }
-        if (position < first || position >= original.size()) {
+        if (position < start.first() || position >= start.original().size()) {
             return CompletableFuture.completedFuture(Reply.conflict("chain_end_outside_range"));
         }
-        last = position;
-        return startStage(Stage.INSERTING, () -> anchor.beforeDeviceInsertionPoint().insertBitwigDevice(CHAIN_ID));
+        return begin(new Grouping(start, position), () -> anchor.beforeDeviceInsertionPoint().insertBitwigDevice(CHAIN_ID));
     }
 
     void tick() {
-        if (inFlight == null) {
+        if (!(state instanceof Running operation)) {
             expireWaiting();
             return;
         }
         try {
-            boolean timedOut = System.nanoTime() >= deadline;
-            switch (stage) {
-                case PINNING -> checkAnchor(timedOut);
-                case INSERTING -> findContainer(timedOut);
-                case SELECTING_CONTAINER -> selectSlot(timedOut);
-                case FINDING_SLOT -> moveRange(timedOut);
-                case MOVING -> checkMove(timedOut);
-                case REMOVING_EMPTY_CHAIN -> checkRemoval(timedOut);
+            boolean timedOut = System.nanoTime() >= operation.deadline();
+            switch (operation) {
+                case Pinning pinning -> checkAnchor(pinning, timedOut);
+                case Grouping grouping -> {
+                    switch (grouping.stage) {
+                        case INSERTING -> findContainer(grouping, timedOut);
+                        case SELECTING_CONTAINER -> selectSlot(grouping, timedOut);
+                        case FINDING_SLOT -> moveRange(grouping, timedOut);
+                        case MOVING -> checkMove(grouping, timedOut);
+                        case REMOVING_EMPTY_CHAIN -> checkRemoval(grouping, timedOut);
+                    }
+                }
             }
         } catch (RuntimeException e) {
-            reportException(e);
+            reportException(operation, e);
         }
     }
 
-    private void checkAnchor(boolean timedOut) {
+    private boolean startStillValid(Start start) {
+        return anchor.exists().get() && anchor.isPinned().get()
+            && anchorAtSourcePosition.get(start.first()).get() && start.original().equals(snapshot(source));
+    }
+
+    private void checkAnchor(Pinning pinning, boolean timedOut) {
+        Start start = pinning.start();
+        int first = start.first();
         if (anchor.isPinned().get() && anchor.exists().get() && anchorAtSourcePosition.get(first).get()
-            && selectionAtAnchor.get() && original.equals(snapshot(source))) {
-            CompletableFuture<Reply> reply = inFlight;
-            inFlight = null;
-            stage = null;
-            waitingDeadline = System.nanoTime() + WAIT_TIMEOUT_NANOS;
-            reply.complete(waiting());
+            && selectionAtAnchor.get() && start.original().equals(snapshot(source))) {
+            var waiting = new Waiting(start, System.nanoTime() + WAIT_TIMEOUT_NANOS);
+            state = waiting;
+            pinning.reply().complete(waitingReply(waiting));
         } else if (timedOut) {
-            finish(Reply.conflict("chain_start_unavailable"));
+            finish(pinning, Reply.conflict("chain_start_unavailable"));
         }
     }
 
-    private void findContainer(boolean timedOut) {
+    private void findContainer(Grouping grouping, boolean timedOut) {
+        int first = grouping.start.first();
+        List<DeviceState> original = grouping.start.original();
         List<DeviceState> devices = snapshot(source);
         if (!timedOut && anchor.exists().get() && anchorAtSourcePosition.get(first + 1).get()
             && devices != null && devices.size() == original.size() + 1
             && devices.subList(0, first).equals(original.subList(0, first))
             && devices.subList(first + 1, devices.size()).equals(original.subList(first, original.size()))) {
-            inserted = devices;
-            containerState = devices.get(first);
+            grouping.inserted = devices;
             // Select the new device before pinning. The cursor must show the actual insertion target.
             source.getItemAt(first).selectInEditor();
-            enter(Stage.SELECTING_CONTAINER);
+            grouping.enter(Stage.SELECTING_CONTAINER);
         } else if (timedOut) {
-            finish(Reply.conflict("chain_insertion_unverified"));
+            finish(grouping, Reply.conflict("chain_insertion_unverified"));
         }
     }
 
-    private void selectSlot(boolean timedOut) {
+    private void selectSlot(Grouping grouping, boolean timedOut) {
         String[] names = container.slotNames().get();
-        if (!timedOut && matchesInsertedContainer() && names.length == 1) {
+        if (!timedOut && matchesInsertedContainer(grouping) && names.length == 1) {
             container.isPinned().set(true);
             if (slot instanceof CursorDeviceSlot selectable) {
                 selectable.selectSlot(names[0]);
             }
-            enter(Stage.FINDING_SLOT);
+            grouping.enter(Stage.FINDING_SLOT);
         } else if (timedOut) {
-            String reason = !containerAtSourcePosition.get(first).get() ? "chain_not_selected"
+            String reason = !containerAtSourcePosition.get(grouping.start.first()).get() ? "chain_not_selected"
                 : !isNativeChain() ? "chain_id_mismatch" : "slot_count_" + names.length;
-            removeEmptyContainer("chain_destination_unverified reason=" + reason);
+            removeEmptyContainer(grouping, "chain_destination_unverified reason=" + reason);
         }
     }
 
-    private void moveRange(boolean timedOut) {
+    private void moveRange(Grouping grouping, boolean timedOut) {
+        int first = grouping.start.first();
         if (!timedOut && anchor.exists().get() && anchor.isPinned().get() && anchorAtSourcePosition.get(first + 1).get()
-            && container.isPinned().get() && matchesInsertedContainer()
+            && container.isPinned().get() && matchesInsertedContainer(grouping)
             && slot.exists().get() && inner.itemCount().get() == 0) {
-            moved = List.copyOf(original.subList(first, last + 1));
-            remaining = new ArrayList<>(original.subList(0, first));
-            remaining.add(containerState);
-            remaining.addAll(original.subList(last + 1, original.size()));
+            List<DeviceState> original = grouping.start.original();
+            List<DeviceState> moved = List.copyOf(original.subList(first, grouping.last + 1));
+            var remaining = new ArrayList<>(original.subList(0, first));
+            remaining.add(grouping.inserted.get(first));
+            remaining.addAll(original.subList(grouping.last + 1, original.size()));
+            grouping.expectedMove = new ExpectedMove(moved, remaining);
             Device[] devices = new Device[moved.size()];
             for (int index = 0; index < devices.length; index++) {
                 devices[index] = source.getItemAt(first + 1 + index);
             }
-            enter(Stage.MOVING);
+            grouping.enter(Stage.MOVING);
             slot.startOfDeviceChainInsertionPoint().moveDevices(devices);
         } else if (timedOut) {
             String reason = !container.isPinned().get() ? "chain_not_pinned"
                 : !slot.exists().get() ? "slot_unavailable"
                 : inner.itemCount().get() != 0 ? "slot_not_empty" : "source_changed";
-            removeEmptyContainer("chain_destination_unverified reason=" + reason);
+            removeEmptyContainer(grouping, "chain_destination_unverified reason=" + reason);
         }
     }
 
-    private void checkMove(boolean timedOut) {
+    private void checkMove(Grouping grouping, boolean timedOut) {
+        int first = grouping.start.first();
+        ExpectedMove expected = grouping.expectedMove;
         if (container.exists().get() && container.isPinned().get() && containerAtOuterPosition.get(first).get()
-            && slot.exists().get() && moved.equals(snapshot(inner)) && remaining.equals(snapshot(outer))) {
-            finish(Reply.state("chain_completed count=" + moved.size()));
+            && slot.exists().get() && expected.inner().equals(snapshot(inner)) && expected.outer().equals(snapshot(outer))) {
+            finish(grouping, Reply.state("chain_completed count=" + expected.inner().size()));
         } else if (timedOut) {
-            removeEmptyContainer("chain_move_unverified");
+            removeEmptyContainer(grouping, "chain_move_unverified");
         }
     }
 
-    private void removeEmptyContainer(String failure) {
-        if (matchesInsertedContainer()
+    private void removeEmptyContainer(Grouping grouping, String failure) {
+        if (matchesInsertedContainer(grouping)
             && slot.exists().get() && inner.itemCount().get() == 0) {
-            destinationFailure = failure;
-            enter(Stage.REMOVING_EMPTY_CHAIN);
-            source.getItemAt(first).deleteObject();
+            grouping.destinationFailure = failure;
+            grouping.enter(Stage.REMOVING_EMPTY_CHAIN);
+            source.getItemAt(grouping.start.first()).deleteObject();
             return;
         }
-        finish(Reply.conflict(failure + " result_unknown"));
+        finish(grouping, Reply.conflict(failure + " result_unknown"));
     }
 
-    private void checkRemoval(boolean timedOut) {
-        if (original.equals(snapshot(source))) {
-            finish(Reply.conflict(destinationFailure + " empty_chain_removed"));
+    private void checkRemoval(Grouping grouping, boolean timedOut) {
+        if (grouping.start.original().equals(snapshot(source))) {
+            finish(grouping, Reply.conflict(grouping.destinationFailure + " empty_chain_removed"));
         } else if (timedOut) {
-            finish(Reply.conflict("chain_cleanup_unverified result_unknown"));
+            finish(grouping, Reply.conflict("chain_cleanup_unverified result_unknown"));
         }
     }
 
-    private boolean matchesInsertedContainer() {
-        return container.exists().get() && containerAtSourcePosition.get(first).get()
-            && isNativeChain() && inserted.equals(snapshot(source));
+    private boolean matchesInsertedContainer(Grouping grouping) {
+        return container.exists().get() && containerAtSourcePosition.get(grouping.start.first()).get()
+            && isNativeChain() && grouping.inserted.equals(snapshot(source));
     }
 
     private boolean isNativeChain() {
@@ -294,57 +353,42 @@ final class ChainControl {
             : matchingPosition(containerIsNativeChain, nativeChains.itemCount().get()) >= 0;
     }
 
-    private Reply waiting() {
-        String name = original.get(first).name().replaceAll("[\\p{Cntrl}\\p{Zl}\\p{Zp}]", " ").strip();
-        long remainingMillis = Math.max(1, TimeUnit.NANOSECONDS.toMillis(waitingDeadline - System.nanoTime()));
+    private Reply waitingReply(Waiting waiting) {
+        int first = waiting.start().first();
+        String name = waiting.start().original().get(first).name().replaceAll("[\\p{Cntrl}\\p{Zl}\\p{Zp}]", " ").strip();
+        long remainingMillis = Math.max(1, TimeUnit.NANOSECONDS.toMillis(waiting.deadline() - System.nanoTime()));
         return new Reply(202, "accepted chain_waiting " + (name.isEmpty() ? "Device " + (first + 1) : name),
             remainingMillis);
     }
 
     private void expireWaiting() {
-        if (waitingDeadline != 0 && System.nanoTime() - waitingDeadline >= 0) {
+        if (state instanceof Waiting waiting && System.nanoTime() - waiting.deadline() >= 0) {
             reset();
         }
     }
 
-    private void enter(Stage next) {
-        stage = next;
-        deadline = System.nanoTime() + STAGE_TIMEOUT_NANOS;
-    }
-
-    private CompletableFuture<Reply> startStage(Stage next, Runnable action) {
-        var reply = new CompletableFuture<Reply>();
-        inFlight = reply;
-        enter(next);
+    private CompletableFuture<Reply> begin(Running operation, Runnable action) {
+        state = operation;
         try {
             action.run();
         } catch (RuntimeException e) {
-            reportException(e);
+            reportException(operation, e);
         }
-        return reply;
+        return operation.reply();
     }
 
-    private void reportException(RuntimeException failure) {
+    private void reportException(Running operation, RuntimeException failure) {
         host.errorln("Chain command failed: " + failure);
-        finish(new Reply(500, "error chain_operation_failed result_unknown"));
+        finish(operation, new Reply(500, "error chain_operation_failed result_unknown"));
     }
 
-    private void finish(Reply result) {
-        CompletableFuture<Reply> reply = inFlight;
+    private void finish(Running operation, Reply result) {
         reset();
-        reply.complete(result);
+        operation.reply().complete(result);
     }
 
     private void reset() {
-        original = null;
-        inserted = null;
-        moved = null;
-        remaining = null;
-        containerState = null;
-        destinationFailure = null;
-        waitingDeadline = 0;
-        stage = null;
-        inFlight = null;
+        state = Idle.INSTANCE;
         anchor.isPinned().set(false);
         container.isPinned().set(false);
     }
