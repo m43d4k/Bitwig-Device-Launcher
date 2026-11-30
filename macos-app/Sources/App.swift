@@ -111,8 +111,8 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
                 runChainCommand(command)
                 return
             }
-            guard let command = DeviceSetCommand(url: url) else {
-                log("Invalid device URL. Use /chain, /chain/cancel or /set with track=master, name, and enabled or window.", failed: true)
+            guard let command = DeviceCommand(url: url) else {
+                log("Invalid device URL. Use /chain, /chain/cancel, /set or /toggle.", failed: true)
                 return
             }
             runDeviceCommand(command)
@@ -256,7 +256,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         }
     }
 
-    private func runDeviceCommand(_ command: DeviceSetCommand) {
+    private func runDeviceCommand(_ command: DeviceCommand) {
         let previous = deviceCommandTask
         deviceCommandTask = Task { [weak self] in
             await previous?.value

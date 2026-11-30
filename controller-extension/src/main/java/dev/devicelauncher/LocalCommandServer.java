@@ -23,6 +23,7 @@ final class LocalCommandServer implements AutoCloseable {
     static final int PORT = 43187;
     private static final String INSERT_PATH = "/insert/";
     private static final String SET_MASTER_PATH = "/device/set/master";
+    private static final String TOGGLE_MASTER_PATH = "/device/toggle/master";
     private static final String CHAIN_PATH = "/device/chain";
     private static final String CLIENT_HEADER = "X-Bitwig-Device-Launcher";
     private static final String POSITION_HEADER = "X-Bitwig-Device-Launcher-Position";
@@ -41,18 +42,22 @@ final class LocalCommandServer implements AutoCloseable {
     private final ArrayBlockingQueue<FutureTask<CompletableFuture<Reply>>> pending = new ArrayBlockingQueue<>(1);
     private final Function<DeviceInsertion, InsertionResult> insert;
     private final Function<DeviceSet, MasterDeviceControl.Result> set;
+    private final Function<String, MasterDeviceControl.Result> toggle;
     private final ChainControl chain;
 
     LocalCommandServer(
         int port, Function<DeviceInsertion, InsertionResult> insert,
-        Function<DeviceSet, MasterDeviceControl.Result> set, ChainControl chain
+        Function<DeviceSet, MasterDeviceControl.Result> set, Function<String, MasterDeviceControl.Result> toggle,
+        ChainControl chain
     ) throws IOException {
         this.insert = insert;
         this.set = set;
+        this.toggle = toggle;
         this.chain = chain;
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 1);
         server.createContext(INSERT_PATH, this::handleCommand);
         server.createContext(SET_MASTER_PATH, this::handleCommand);
+        server.createContext(TOGGLE_MASTER_PATH, this::handleCommand);
         server.createContext(CHAIN_PATH, this::handleCommand);
         server.start();
     }
@@ -104,7 +109,15 @@ final class LocalCommandServer implements AutoCloseable {
                     var headers = exchange.getRequestHeaders();
                     DeviceSet command = DeviceSet.parse(readBody(exchange, "invalid_device_name"),
                         headers.getFirst(ENABLED_HEADER), headers.getFirst(WINDOW_HEADER));
-                    action = () -> CompletableFuture.completedFuture(deviceSetReply(set.apply(command)));
+                    action = () -> CompletableFuture.completedFuture(deviceReply(set.apply(command)));
+                } else if (TOGGLE_MASTER_PATH.equals(path)) {
+                    var headers = exchange.getRequestHeaders();
+                    if (headers.containsKey(ENABLED_HEADER) || headers.containsKey(WINDOW_HEADER)) {
+                        throw new IllegalArgumentException("unexpected_device_state");
+                    }
+                    String name = readBody(exchange, "invalid_device_name");
+                    DeviceSet.validateName(name);
+                    action = () -> CompletableFuture.completedFuture(deviceReply(toggle.apply(name)));
                 } else {
                     respond(exchange, 404, "error unknown_command");
                     return;
@@ -133,6 +146,7 @@ final class LocalCommandServer implements AutoCloseable {
             } catch (ExecutionException e) {
                 String message = switch (path) {
                     case SET_MASTER_PATH -> "error device_set_failed result_unknown";
+                    case TOGGLE_MASTER_PATH -> "error device_toggle_failed result_unknown";
                     case CHAIN_PATH, CHAIN_PATH + "/cancel", CHAIN_PATH + "/status" ->
                         "error chain_command_failed result_unknown";
                     default -> "error insertion_request_failed";
@@ -157,7 +171,7 @@ final class LocalCommandServer implements AutoCloseable {
         };
     }
 
-    private static Reply deviceSetReply(MasterDeviceControl.Result result) {
+    private static Reply deviceReply(MasterDeviceControl.Result result) {
         return switch (result) {
             case ACCEPTED -> new Reply(202, "accepted result_unverified");
             case NOT_FOUND -> new Reply(409, "error device_not_found");

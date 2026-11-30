@@ -2,9 +2,7 @@ package dev.devicelauncher;
 
 record DeviceSet(String name, Boolean enabled, Boolean windowOpen) {
     static DeviceSet parse(String name, String enabled, String window) {
-        if (name.isBlank() || name.codePoints().anyMatch(Character::isISOControl)) {
-            throw new IllegalArgumentException("invalid_device_name");
-        }
+        validateName(name);
 
         Boolean enabledValue = switch (enabled) {
             case null -> null;
@@ -22,5 +20,11 @@ record DeviceSet(String name, Boolean enabled, Boolean windowOpen) {
             throw new IllegalArgumentException("missing_device_state");
         }
         return new DeviceSet(name, enabledValue, windowValue);
+    }
+
+    static void validateName(String name) {
+        if (name.isBlank() || name.codePoints().anyMatch(Character::isISOControl)) {
+            throw new IllegalArgumentException("invalid_device_name");
+        }
     }
 }

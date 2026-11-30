@@ -76,19 +76,26 @@ struct InsertCommand {
     }
 }
 
-struct DeviceSetCommand {
+struct DeviceCommand {
+    enum Action: String {
+        case set, toggle
+    }
+
     let name: String
+    private let action: Action
     private let headers: [String: String]
 
     init?(url: URL) {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.scheme == LauncherCommand.scheme, components.host == "device",
-              components.percentEncodedPath == "/set", components.fragment == nil,
+              components.percentEncodedPath.hasPrefix("/"),
+              let action = Action(rawValue: String(components.percentEncodedPath.dropFirst())),
+              components.fragment == nil,
               components.user == nil, components.password == nil, components.port == nil else { return nil }
-        self.init(options: (components.queryItems ?? []).map { ($0.name, $0.value) })
+        self.init(action: action, options: (components.queryItems ?? []).map { ($0.name, $0.value) })
     }
 
-    init?(options: [(String, String?)]) {
+    init?(action: Action, options: [(String, String?)]) {
         var values: [String: String] = [:]
         for (option, value) in options {
             guard ["track", "name", "enabled", "window"].contains(option), let value,
@@ -105,14 +112,20 @@ struct DeviceSetCommand {
             guard ["show", "hide"].contains(window) else { return nil }
             headers["X-Bitwig-Device-Launcher-Window"] = window
         }
-        guard !headers.isEmpty else { return nil }
+        switch action {
+        case .set:
+            guard !headers.isEmpty else { return nil }
+        case .toggle:
+            guard headers.isEmpty else { return nil }
+        }
         self.name = name
+        self.action = action
         self.headers = headers
     }
 
     func send(baseURL: URL = ControllerClient.baseURL) async throws -> CommandReply {
         try await ControllerClient.post(
-            to: baseURL.appendingPathComponent("device/set/master"), body: name,
+            to: baseURL.appendingPathComponent("device/\(action.rawValue)/master"), body: name,
             headers: headers, accepts: { $0 == "accepted result_unverified" }
         )
     }
@@ -213,14 +226,16 @@ enum LauncherCommand {
                               for: ChainCommand.activityName)
             }
         }
-        guard arguments.first == "set" else { throw usage }
+        guard let commandName = arguments.first, let action = DeviceCommand.Action(rawValue: commandName) else {
+            throw usage
+        }
         var pairs = arguments.dropFirst().makeIterator()
         var options: [(String, String?)] = []
         while let flag = pairs.next() {
             guard flag.hasPrefix("--"), let value = pairs.next() else { throw usage }
             options.append((String(flag.dropFirst(2)), value))
         }
-        guard let command = DeviceSetCommand(options: options) else { throw usage }
+        guard let command = DeviceCommand(action: action, options: options) else { throw usage }
         return report(try await command.send(), for: command.name)
     }
 
@@ -254,6 +269,7 @@ enum LauncherCommand {
             Usage: DeviceLauncher show | toggle | insert --format <bitwig-native|vst3|clap|vst2|bitwig-preset> --device-id <ID or .bwpreset filename>
                    DeviceLauncher device set --track master --name <display name> [--enabled <on|off>] [--window <show|hide>]
                    Specify at least one of --enabled or --window.
+                   DeviceLauncher device toggle --track master --name <display name>
                    DeviceLauncher device chain [cancel]
             """)
     }

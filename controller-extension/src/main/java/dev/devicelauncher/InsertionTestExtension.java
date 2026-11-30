@@ -55,7 +55,7 @@ public final class InsertionTestExtension extends ControllerExtension {
         try {
             server = new LocalCommandServer(LocalCommandServer.PORT,
                 request -> insertDevice(request, track, device, position.get()),
-                masterDevices::set, chain);
+                masterDevices::set, masterDevices::toggle, chain);
             host.println("External commands listening on 127.0.0.1:" + server.port());
             scheduleRequests(server, chain);
         } catch (IOException e) {

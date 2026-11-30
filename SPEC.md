@@ -105,6 +105,12 @@ open -g 'bitwig-device-launcher://device/set?track=master&name=Check%20EQ&enable
 open -g 'bitwig-device-launcher://device/set?track=master&name=Check%20EQ&enabled=off&window=hide'
 ```
 
+`device toggle --track master --name "Check EQ"` は、対象プラグインのウィンドウの開閉状態を基準に切り替える。閉じていればオンにして開き、開いていれば閉じてオフにする。ウィンドウだけを手で閉じた場合は、次の実行でウィンドウを開き直す。
+
+```bash
+open -g 'bitwig-device-launcher://device/toggle?track=master&name=Check%20EQ'
+```
+
 Controller Extensionが変更を要求した時点で、要求を受理したことと操作結果が未確認であることを返す。
 URL経由ではController Extensionの応答をメニューバーのアクティビティログに表示する。`open` の終了ステータスはURLの受け渡し結果を示す。
 
@@ -193,4 +199,3 @@ My Library/
 ## 未決定事項
 
 - デバイスの直接挿入で、Bitwig側の挿入結果を確認する方法
-- `device toggle` を設ける場合、有効状態とウィンドウの開閉状態が揃っていないときに、どちらを切り替えの基準にするか

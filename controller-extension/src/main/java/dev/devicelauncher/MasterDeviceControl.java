@@ -1,5 +1,7 @@
 package dev.devicelauncher;
 
+import java.util.function.Consumer;
+
 import com.bitwig.extension.controller.api.Device;
 import com.bitwig.extension.controller.api.DeviceBank;
 import com.bitwig.extension.controller.api.MasterTrack;
@@ -25,10 +27,22 @@ final class MasterDeviceControl {
             device.exists().markInterested();
             device.isPlugin().markInterested();
             device.name().markInterested();
+            device.isWindowOpen().markInterested();
         }
     }
 
     Result set(DeviceSet request) {
+        return applyToMatchingPlugin(request.name(), device -> setState(device, request.enabled(), request.windowOpen()));
+    }
+
+    Result toggle(String name) {
+        return applyToMatchingPlugin(name, device -> {
+            boolean open = !device.isWindowOpen().get();
+            setState(device, open, open);
+        });
+    }
+
+    private Result applyToMatchingPlugin(String name, Consumer<Device> action) {
         if (!master.exists().get()) {
             return Result.CHAIN_UNAVAILABLE;
         }
@@ -45,7 +59,7 @@ final class MasterDeviceControl {
             if (!device.exists().get()) {
                 return Result.CHAIN_UNAVAILABLE;
             }
-            if (device.isPlugin().get() && request.name().equals(device.name().get())) {
+            if (device.isPlugin().get() && name.equals(device.name().get())) {
                 if (target != null) {
                     return Result.AMBIGUOUS;
                 }
@@ -55,16 +69,19 @@ final class MasterDeviceControl {
         if (target == null) {
             return Result.NOT_FOUND;
         }
-
-        if (Boolean.FALSE.equals(request.windowOpen())) {
-            target.isWindowOpen().set(false);
-        }
-        if (request.enabled() != null) {
-            target.isEnabled().set(request.enabled());
-        }
-        if (Boolean.TRUE.equals(request.windowOpen())) {
-            target.isWindowOpen().set(true);
-        }
+        action.accept(target);
         return Result.ACCEPTED;
+    }
+
+    private static void setState(Device device, Boolean enabled, Boolean windowOpen) {
+        if (Boolean.FALSE.equals(windowOpen)) {
+            device.isWindowOpen().set(false);
+        }
+        if (enabled != null) {
+            device.isEnabled().set(enabled);
+        }
+        if (Boolean.TRUE.equals(windowOpen)) {
+            device.isWindowOpen().set(true);
+        }
     }
 }
