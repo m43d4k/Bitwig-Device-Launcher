@@ -20,11 +20,16 @@ import com.bitwig.extension.controller.api.SpecificDevice;
 final class ChainControl {
     private static final UUID CHAIN_ID = UUID.fromString("c86d21fb-d544-4daf-a1bf-57de22aa320c");
     private static final int MAX_DEVICES = 128;
+    private static final long WAIT_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(10);
     private static final long STAGE_TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(650);
 
     enum Command { ADVANCE, CANCEL, STATUS }
 
-    record Reply(int status, String message) {
+    record Reply(int status, String message, long waitingMillis) {
+        Reply(int status, String message) {
+            this(status, message, 0);
+        }
+
         static Reply conflict(String reason) {
             return new Reply(409, "error " + reason);
         }
@@ -60,6 +65,7 @@ final class ChainControl {
     private Stage stage;
     private CompletableFuture<Reply> inFlight;
     private long deadline;
+    private long waitingDeadline;
     private List<DeviceState> original;
     private List<DeviceState> inserted;
     private List<DeviceState> moved;
@@ -122,6 +128,7 @@ final class ChainControl {
             reset();
             return CompletableFuture.completedFuture(Reply.state("chain_cancelled"));
         }
+        expireWaiting();
         if (original != null && (!anchor.exists().get() || !anchor.isPinned().get()
             || !anchorAtSourcePosition.get(first).get() || !original.equals(snapshot(source)))) {
             reset();
@@ -165,6 +172,7 @@ final class ChainControl {
 
     void tick() {
         if (inFlight == null) {
+            expireWaiting();
             return;
         }
         try {
@@ -188,6 +196,7 @@ final class ChainControl {
             CompletableFuture<Reply> reply = inFlight;
             inFlight = null;
             stage = null;
+            waitingDeadline = System.nanoTime() + WAIT_TIMEOUT_NANOS;
             reply.complete(waiting());
         } else if (timedOut) {
             finish(Reply.conflict("chain_start_unavailable"));
@@ -287,7 +296,15 @@ final class ChainControl {
 
     private Reply waiting() {
         String name = original.get(first).name().replaceAll("[\\p{Cntrl}\\p{Zl}\\p{Zp}]", " ").strip();
-        return Reply.state("chain_waiting " + (name.isEmpty() ? "Device " + (first + 1) : name));
+        long remainingMillis = Math.max(1, TimeUnit.NANOSECONDS.toMillis(waitingDeadline - System.nanoTime()));
+        return new Reply(202, "accepted chain_waiting " + (name.isEmpty() ? "Device " + (first + 1) : name),
+            remainingMillis);
+    }
+
+    private void expireWaiting() {
+        if (waitingDeadline != 0 && System.nanoTime() - waitingDeadline >= 0) {
+            reset();
+        }
     }
 
     private void enter(Stage next) {
@@ -325,6 +342,7 @@ final class ChainControl {
         remaining = null;
         containerState = null;
         destinationFailure = null;
+        waitingDeadline = 0;
         stage = null;
         inFlight = null;
         anchor.isPinned().set(false);

@@ -37,6 +37,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
     private var deviceCommandTask: Task<Void, Never>?
     private var chainStatusTask: Task<Void, Never>?
     private var chainStartName: String?
+    private var chainSecondsRemaining: Int?
     private var chainWaitingPanel: ChainWaitingPanel?
     private var lastChainActivity: Date?
 
@@ -285,6 +286,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         chainStatusTask?.cancel()
         guard bitwigRunning else {
             chainStartName = nil
+            chainSecondsRemaining = nil
             updateChainWaitingPanel()
             return
         }
@@ -292,14 +294,22 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
             while !Task.isCancelled {
                 let reply = try? await ChainCommand.status.send()
                 guard !Task.isCancelled, let self else { return }
-                if let reply, reply.accepted, reply.message.hasPrefix(ChainCommand.waitingPrefix) {
-                    self.chainStartName = String(reply.message.dropFirst(ChainCommand.waitingPrefix.count))
-                } else {
+                guard let reply, reply.accepted, reply.message.hasPrefix(ChainCommand.waitingPrefix) else {
                     self.chainStartName = nil
+                    self.chainSecondsRemaining = nil
+                    self.updateChainWaitingPanel()
+                    return
                 }
+                self.chainStartName = String(reply.message.dropFirst(ChainCommand.waitingPrefix.count))
+                let millis = reply.chainWaitingMillis
+                let countdown = millis.flatMap { (1...3_000).contains($0) ? $0 : nil }
+                self.chainSecondsRemaining = countdown.map { ($0 + 999) / 1_000 }
                 self.updateChainWaitingPanel()
-                guard self.chainStartName != nil else { return }
-                try? await Task.sleep(for: .milliseconds(750))
+
+                // Refresh at the first countdown tick, then at each displayed second boundary.
+                let pollDelay = millis.map { $0 > 3_000 ? min(750, $0 - 3_000) : 750 } ?? 750
+                let delay = countdown.map { 1 + ($0 - 1) % 1_000 } ?? pollDelay
+                try? await Task.sleep(for: .milliseconds(delay))
             }
         }
     }
@@ -318,7 +328,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
             ?? NSScreen.main else { return }
         let panel = chainWaitingPanel ?? ChainWaitingPanel()
         chainWaitingPanel = panel
-        panel.show(start: chainStartName, on: screen)
+        panel.show(start: chainStartName, secondsRemaining: chainSecondsRemaining, on: screen)
     }
 
     @objc private func showEditor() {

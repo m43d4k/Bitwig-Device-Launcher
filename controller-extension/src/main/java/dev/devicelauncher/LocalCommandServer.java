@@ -28,9 +28,14 @@ final class LocalCommandServer implements AutoCloseable {
     private static final String POSITION_HEADER = "X-Bitwig-Device-Launcher-Position";
     private static final String ENABLED_HEADER = "X-Bitwig-Device-Launcher-Enabled";
     private static final String WINDOW_HEADER = "X-Bitwig-Device-Launcher-Window";
+    private static final String CHAIN_WAIT_HEADER = "X-Bitwig-Device-Launcher-Chain-Wait-Ms";
     private static final int MAX_BODY_BYTES = 1024;
 
-    private record Reply(int status, String message) {}
+    private record Reply(int status, String message, long waitingMillis) {
+        Reply(int status, String message) {
+            this(status, message, 0);
+        }
+    }
 
     private final HttpServer server;
     private final ArrayBlockingQueue<FutureTask<CompletableFuture<Reply>>> pending = new ArrayBlockingQueue<>(1);
@@ -91,7 +96,7 @@ final class LocalCommandServer implements AutoCloseable {
                         throw new IllegalArgumentException("unexpected_chain_body");
                     }
                     action = () -> chain.request(chainCommand)
-                        .thenApply(reply -> new Reply(reply.status(), reply.message()));
+                        .thenApply(reply -> new Reply(reply.status(), reply.message(), reply.waitingMillis()));
                 } else if (insertion) {
                     DeviceInsertion command = readInsertion(exchange);
                     action = () -> CompletableFuture.completedFuture(insertionReply(insert.apply(command)));
@@ -118,6 +123,9 @@ final class LocalCommandServer implements AutoCloseable {
             try {
                 CompletableFuture<Reply> response = request.get(chainCommand == null ? 2 : 1, TimeUnit.SECONDS);
                 Reply reply = response.get(chainCommand == null ? 0 : 3500, TimeUnit.MILLISECONDS);
+                if (reply.waitingMillis() > 0) {
+                    exchange.getResponseHeaders().set(CHAIN_WAIT_HEADER, Long.toString(reply.waitingMillis()));
+                }
                 respond(exchange, reply.status(), reply.message());
             } catch (TimeoutException e) {
                 request.cancel(false);

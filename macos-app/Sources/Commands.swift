@@ -3,6 +3,7 @@ import AppKit
 struct CommandReply {
     var message: String
     var accepted: Bool
+    var chainWaitingMillis: Int? = nil
 }
 
 private enum ControllerClient {
@@ -20,9 +21,11 @@ private enum ControllerClient {
         request.httpBody = Data(body.utf8)
         let (data, response) = try await URLSession.shared.data(for: request)
         let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
-        let accepted = (response as? HTTPURLResponse)?.statusCode == 202 && accepts(text)
+        let http = response as? HTTPURLResponse
+        let accepted = http?.statusCode == 202 && accepts(text)
+        let waitingMillis = http?.value(forHTTPHeaderField: "X-Bitwig-Device-Launcher-Chain-Wait-Ms").flatMap(Int.init)
         let message = text.isEmpty ? "The Bitwig extension returned no response text." : text
-        return CommandReply(message: message, accepted: accepted)
+        return CommandReply(message: message, accepted: accepted, chainWaitingMillis: waitingMillis)
     }
 }
 
