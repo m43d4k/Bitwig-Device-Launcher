@@ -50,20 +50,25 @@ final class LocalCommandServer implements AutoCloseable {
         static Route immediate(RequestReader read, String exceptionMessage) {
             return new Route(read, 2_000, 0, exceptionMessage);
         }
+
+        static Route master(RequestReader read, String exceptionMessage) {
+            return new Route(read, 2_000, 1_500, exceptionMessage);
+        }
     }
 
     private final HttpServer server;
     private final ArrayBlockingQueue<FutureTask<CompletableFuture<Reply>>> pending = new ArrayBlockingQueue<>(1);
     private final Function<DeviceInsertion, InsertionResult> insert;
-    private final Function<DeviceSet, MasterDeviceControl.Result> set;
-    private final Function<String, MasterDeviceControl.Result> toggle;
+    private final Function<DeviceSet, CompletableFuture<MasterDeviceControl.Result>> set;
+    private final Function<String, CompletableFuture<MasterDeviceControl.Result>> toggle;
     private final ChainControl chain;
     private final Consumer<Runnable> scheduleOnController;
     private volatile boolean closed;
 
     LocalCommandServer(
         int port, Function<DeviceInsertion, InsertionResult> insert,
-        Function<DeviceSet, MasterDeviceControl.Result> set, Function<String, MasterDeviceControl.Result> toggle,
+        Function<DeviceSet, CompletableFuture<MasterDeviceControl.Result>> set,
+        Function<String, CompletableFuture<MasterDeviceControl.Result>> toggle,
         ChainControl chain, Consumer<Runnable> scheduleOnController
     ) throws IOException {
         this.insert = insert;
@@ -122,20 +127,20 @@ final class LocalCommandServer implements AutoCloseable {
             case CHAIN_PATH -> chainRoute(ChainControl.Command.ADVANCE);
             case CHAIN_PATH + "/cancel" -> chainRoute(ChainControl.Command.CANCEL);
             case CHAIN_PATH + "/status" -> chainRoute(ChainControl.Command.STATUS);
-            case SET_MASTER_PATH -> Route.immediate(exchange -> {
+            case SET_MASTER_PATH -> Route.master(exchange -> {
                 var headers = exchange.getRequestHeaders();
                 DeviceSet command = DeviceSet.parse(readBody(exchange, "invalid_device_name"),
                     headers.getFirst(ENABLED_HEADER), headers.getFirst(WINDOW_HEADER));
-                return () -> CompletableFuture.completedFuture(deviceReply(set.apply(command)));
+                return () -> set.apply(command).thenApply(LocalCommandServer::deviceReply);
             }, "error device_set_failed result_unknown");
-            case TOGGLE_MASTER_PATH -> Route.immediate(exchange -> {
+            case TOGGLE_MASTER_PATH -> Route.master(exchange -> {
                 var headers = exchange.getRequestHeaders();
                 if (headers.containsKey(ENABLED_HEADER) || headers.containsKey(WINDOW_HEADER)) {
                     throw new IllegalArgumentException("unexpected_device_state");
                 }
                 String name = readBody(exchange, "invalid_device_name");
                 DeviceSet.validateName(name);
-                return () -> CompletableFuture.completedFuture(deviceReply(toggle.apply(name)));
+                return () -> toggle.apply(name).thenApply(LocalCommandServer::deviceReply);
             }, "error device_toggle_failed result_unknown");
             default -> null;
         };
@@ -208,6 +213,7 @@ final class LocalCommandServer implements AutoCloseable {
             case AMBIGUOUS -> new Reply(409, "error ambiguous_device_name");
             case CHAIN_UNAVAILABLE -> new Reply(503, "error master_chain_unavailable");
             case CHAIN_TOO_LARGE -> new Reply(409, "error master_chain_too_large");
+            case BUSY -> new Reply(503, "error controller_busy");
         };
     }
 

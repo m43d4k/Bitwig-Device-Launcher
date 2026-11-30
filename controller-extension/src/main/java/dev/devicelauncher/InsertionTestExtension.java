@@ -25,6 +25,7 @@ public final class InsertionTestExtension extends ControllerExtension {
 
     private LocalCommandServer server;
     private ChainControl chain;
+    private MasterDeviceControl masterDevices;
 
     InsertionTestExtension(InsertionTestDefinition definition, ControllerHost host) {
         super(definition, host);
@@ -50,7 +51,7 @@ public final class InsertionTestExtension extends ControllerExtension {
         settings.getSignalSetting("Test Device", CATEGORY, "Insert EQ+")
             .addSignalObserver(() -> insertDevice(EQ_PLUS, track, device, position.get()));
 
-        var masterDevices = new MasterDeviceControl(host.createMasterTrack(0));
+        masterDevices = new MasterDeviceControl(host, host.createMasterTrack(0));
         chain = new ChainControl(host, track, device);
         try {
             server = new LocalCommandServer(LocalCommandServer.PORT,
@@ -105,6 +106,10 @@ public final class InsertionTestExtension extends ControllerExtension {
         if (chain != null) {
             chain.stop();
             chain = null;
+        }
+        if (masterDevices != null) {
+            masterDevices.stop();
+            masterDevices = null;
         }
     }
 
