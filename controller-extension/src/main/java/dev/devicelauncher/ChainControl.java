@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import com.bitwig.extension.controller.api.BooleanValue;
 import com.bitwig.extension.controller.api.ControllerHost;
@@ -16,6 +17,8 @@ import com.bitwig.extension.controller.api.DeviceBank;
 import com.bitwig.extension.controller.api.DeviceSlot;
 import com.bitwig.extension.controller.api.PinnableCursorDevice;
 import com.bitwig.extension.controller.api.SpecificDevice;
+import com.bitwig.extension.controller.api.Subscribable;
+import com.bitwig.extension.controller.api.Value;
 
 final class ChainControl {
     private static final UUID CHAIN_ID = UUID.fromString("c86d21fb-d544-4daf-a1bf-57de22aa320c");
@@ -111,8 +114,10 @@ final class ChainControl {
     private final List<BooleanValue> containerAtSourcePosition;
     private final List<BooleanValue> containerAtOuterPosition;
     private final List<BooleanValue> containerIsNativeChain;
+    private final List<Subscribable> groupingSubscriptions = new ArrayList<>();
 
     private State state = Idle.INSTANCE;
+    private int subscribedGroupingCount;
 
     ChainControl(ControllerHost host, CursorTrack track, PinnableCursorDevice selection) {
         this.host = host;
@@ -122,10 +127,10 @@ final class ChainControl {
         container = track.createCursorDevice("chain-container", "Chain Container", 0, CursorDeviceFollowMode.FOLLOW_SELECTION);
         anchor.isPinned().set(false);
         container.isPinned().set(false);
-        for (var cursor : List.of(anchor, container)) {
-            cursor.exists().markInterested();
-            cursor.isPinned().markInterested();
-        }
+        anchor.exists().markInterested();
+        anchor.isPinned().markInterested();
+        observeWhileGrouping(container.exists());
+        observeWhileGrouping(container.isPinned());
         selectionAtAnchor = selection.createEqualsValue(anchor);
         selectionAtAnchor.markInterested();
         sameSourceChain = selection.deviceChain().createEqualsValue(anchor.deviceChain());
@@ -134,13 +139,13 @@ final class ChainControl {
         source = anchor.createSiblingsDeviceBank(MAX_DEVICES + 1);
         outer = container.createSiblingsDeviceBank(MAX_DEVICES + 1);
         slot = container.getCursorSlot();
-        slot.exists().markInterested();
-        container.slotNames().markInterested();
+        observeWhileGrouping(slot.exists());
+        observeWhileGrouping(container.slotNames());
         inner = slot.createDeviceBank(MAX_DEVICES);
         // Bitwig 6.1 exposes the UUID-specific proxy's existence through SpecificDevice.
         if (container.createSpecificBitwigDevice(CHAIN_ID) instanceof SpecificDevice specific) {
             nativeContainer = specific.exists();
-            nativeContainer.markInterested();
+            observeWhileGrouping(nativeContainer);
             nativeChains = null;
             containerIsNativeChain = List.of();
         } else {
@@ -148,15 +153,19 @@ final class ChainControl {
             nativeChains = anchor.createSiblingsDeviceBank(MAX_DEVICES + 1);
             nativeChains.setDeviceMatcher(host.createBitwigDeviceMatcher(CHAIN_ID));
             nativeChains.itemCount().markInterested();
-            containerIsNativeChain = observeIdentity(container, nativeChains);
+            pauseWhileIdle(nativeChains);
+            containerIsNativeChain = observeIdentity(container, nativeChains, this::observeWhileGrouping);
         }
         observe(source);
         observe(outer);
         observe(inner);
-        selectionAtSourcePosition = observeIdentity(selection, source);
-        anchorAtSourcePosition = observeIdentity(anchor, source);
-        containerAtSourcePosition = observeIdentity(container, source);
-        containerAtOuterPosition = observeIdentity(container, outer);
+        // Pausing each bank detaches its device list and all of its item targets.
+        pauseWhileIdle(outer);
+        pauseWhileIdle(inner);
+        selectionAtSourcePosition = observeIdentity(selection, source, Value::markInterested);
+        anchorAtSourcePosition = observeIdentity(anchor, source, Value::markInterested);
+        containerAtSourcePosition = observeIdentity(container, source, this::observeWhileGrouping);
+        containerAtOuterPosition = observeIdentity(container, outer, this::observeWhileGrouping);
     }
 
     CompletableFuture<Reply> request(Command command) {
@@ -212,7 +221,14 @@ final class ChainControl {
         if (position < start.first() || position >= start.original().size()) {
             return CompletableFuture.completedFuture(Reply.conflict("chain_end_outside_range"));
         }
-        return begin(new Grouping(start, position), () -> anchor.beforeDeviceInsertionPoint().insertBitwigDevice(CHAIN_ID));
+        return begin(new Grouping(start, position), () -> {
+            // Start receiving updates before insertion so the existing readback checks can use them.
+            for (Subscribable subscription : groupingSubscriptions) {
+                subscription.subscribe();
+                subscribedGroupingCount++;
+            }
+            anchor.beforeDeviceInsertionPoint().insertBitwigDevice(CHAIN_ID);
+        });
     }
 
     private void scheduleProgress(Running operation) {
@@ -412,8 +428,14 @@ final class ChainControl {
 
     private void reset() {
         state = Idle.INSTANCE;
-        anchor.isPinned().set(false);
-        container.isPinned().set(false);
+        try {
+            anchor.isPinned().set(false);
+            container.isPinned().set(false);
+        } finally {
+            while (subscribedGroupingCount > 0) {
+                groupingSubscriptions.get(--subscribedGroupingCount).unsubscribe();
+            }
+        }
     }
 
     void stop() {
@@ -422,6 +444,18 @@ final class ChainControl {
         } else if (state instanceof Waiting) {
             reset();
         }
+    }
+
+    private void observeWhileGrouping(Value<?> value) {
+        value.markInterested();
+        pauseWhileIdle(value);
+    }
+
+    private void pauseWhileIdle(Subscribable subscription) {
+        if (subscription.isSubscribed()) {
+            subscription.unsubscribe();
+        }
+        groupingSubscriptions.add(subscription);
     }
 
     private static void observe(DeviceBank bank) {
@@ -437,13 +471,11 @@ final class ChainControl {
         }
     }
 
-    private static List<BooleanValue> observeIdentity(Device cursor, DeviceBank bank) {
+    private static List<BooleanValue> observeIdentity(Device cursor, DeviceBank bank, Consumer<Value<?>> observeValue) {
         var values = new ArrayList<BooleanValue>(bank.getSizeOfBank());
         for (int index = 0; index < bank.getSizeOfBank(); index++) {
-            Device device = bank.getItemAt(index);
-            device.exists().markInterested();
-            BooleanValue equal = cursor.createEqualsValue(device);
-            equal.markInterested();
+            BooleanValue equal = cursor.createEqualsValue(bank.getItemAt(index));
+            observeValue.accept(equal);
             values.add(equal);
         }
         return values;

@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 
 private let accent = NSColor(srgbRed: 1, green: 0.55, blue: 0.73, alpha: 1)
 private let backdrop = NSColor(srgbRed: 0.17, green: 0.18, blue: 0.21, alpha: 1)
@@ -144,8 +145,9 @@ final class LauncherPanel: NSPanel, NSWindowDelegate {
         let body: [NSView] = cards.isEmpty ? [
             NSTextField(labelWithString: "Add devices from the menu bar’s Edit Library… item.")
         ] : cards
-        flow.setSections([categoryButtons.map(\.button), subcategoryButtons.map(\.button), body])
-        applyFlowLayout(canvas.settings?.layoutValue ?? library.layout)
+        let layout = canvas.settings?.layoutValue ?? library.layout
+        sizeSections(for: layout)
+        flow.setSections([categoryButtons.map(\.button), subcategoryButtons.map(\.button), body], layout: layout)
     }
 
     private func tab(
@@ -169,7 +171,8 @@ final class LauncherPanel: NSPanel, NSWindowDelegate {
         button.setAccessibilityLabel(card.title)
         button.toolTip = card.identifier
         let url = store?.imageURL(for: card, category: category, subcategory: subcategory)
-        if let url, let image = NSImage(contentsOf: url), image.size.height > 0 {
+        let scale = targetScreen?.backingScaleFactor ?? backingScaleFactor
+        if let url, let image = LauncherCardImage.load(from: url, backingScale: scale) {
             button.image = image
             button.setButtonType(.momentaryChange)
         }
@@ -177,6 +180,11 @@ final class LauncherPanel: NSPanel, NSWindowDelegate {
     }
 
     private func applyFlowLayout(_ layout: LauncherLayout) {
+        sizeSections(for: layout)
+        flow.apply(layout)
+    }
+
+    private func sizeSections(for layout: LauncherLayout) {
         let tabSize = CGFloat(layout.tabSize)
         for (button, selected) in tabs {
             styleTitle(button, title: button.title, color: selected ? .black : .white, size: tabSize)
@@ -199,7 +207,6 @@ final class LauncherPanel: NSPanel, NSWindowDelegate {
         canvas.topMargin = CGFloat(layout.safeTop)
         canvas.bottomMargin = CGFloat(layout.safeBottom)
         canvas.needsLayout = true
-        flow.apply(layout)
     }
 
     private func style(_ button: NSButton, background: NSColor) {
@@ -212,6 +219,32 @@ final class LauncherPanel: NSPanel, NSWindowDelegate {
         button.attributedTitle = NSAttributedString(string: title, attributes: [
             .foregroundColor: color, .font: NSFont.systemFont(ofSize: size, weight: .medium),
         ])
+    }
+}
+
+enum LauncherCardImage {
+    static func load(from url: URL, backingScale: CGFloat) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let pixelWidth = properties[kCGImagePropertyPixelWidth] as? Int, pixelWidth > 0,
+              let pixelHeight = properties[kCGImagePropertyPixelHeight] as? Int, pixelHeight > 0 else { return nil }
+
+        let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+        let rotatesImage = (5...8).contains(orientation)
+        let width = CGFloat(rotatesImage ? pixelHeight : pixelWidth)
+        let height = CGFloat(rotatesImage ? pixelWidth : pixelHeight)
+        // Keep enough pixels for the largest live preview at the target screen's scale.
+        let maximumHeight = CGFloat(LauncherLayout.imageHeightRange.upperBound) * backingScale
+        let scale = min(1, maximumHeight / height)
+        let maximumDimension = max(1, Int(ceil(max(width, height) * scale)))
+        let options = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maximumDimension,
+        ] as CFDictionary
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return nil }
+        return NSImage(cgImage: thumbnail, size: NSSize(width: width, height: height))
     }
 }
 
@@ -286,26 +319,31 @@ private final class LauncherScrollView: NSScrollView {
 private final class LauncherFlow: NSView {
     private var sections: [[NSView]] = []
     private var layoutValue = LauncherLayout()
+    private var arrangedWidth: CGFloat?
     override var isFlipped: Bool { true }
 
-    func setSections(_ sections: [[NSView]]) {
+    func setSections(_ sections: [[NSView]], layout: LauncherLayout) {
         subviews.forEach { $0.removeFromSuperview() }
         self.sections = sections
+        layoutValue = layout
         for view in sections.joined() {
             if view.frame.width == 0 { view.frame.size = view.fittingSize }
             addSubview(view)
         }
+        arrangedWidth = nil
         arrange(width: enclosingScrollView?.contentSize.width ?? bounds.width)
         scroll(.zero)
     }
 
     func apply(_ layout: LauncherLayout) {
         layoutValue = layout
+        arrangedWidth = nil
         arrange(width: enclosingScrollView?.contentSize.width ?? bounds.width)
     }
 
     func arrange(width: CGFloat) {
-        guard width > 0 else { return }
+        guard width > 0, width != arrangedWidth else { return }
+        arrangedWidth = width
         let horizontalSpacing: CGFloat = 8
         var y = CGFloat(16 + layoutValue.tabY)
         var sectionSpacing: CGFloat = 0

@@ -1,6 +1,8 @@
 import AppKit
 
 struct LauncherLayout: Codable, Equatable {
+    static let imageHeightRange = 60...220
+
     var fullScreen = true
     var windowWidth = 760
     var windowHeight = 380
@@ -43,7 +45,7 @@ struct LauncherLayout: Codable, Equatable {
 
     static let cardFields: [Field] = [
         Field(title: "Card side margin", key: \.cardMargin, range: 0...96),
-        Field(title: "Image height", key: \.imageHeight, range: 60...220),
+        Field(title: "Image height", key: \.imageHeight, range: imageHeightRange),
         Field(title: "Card vertical offset", key: \.cardsY, range: -14...180),
     ]
 
