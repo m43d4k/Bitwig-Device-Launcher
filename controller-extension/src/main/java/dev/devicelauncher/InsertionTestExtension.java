@@ -51,21 +51,24 @@ public final class InsertionTestExtension extends ControllerExtension {
             .addSignalObserver(() -> insertDevice(EQ_PLUS, track, device, position.get()));
 
         var masterDevices = new MasterDeviceControl(host.createMasterTrack(0));
+        var chain = new ChainControl(host, track, device);
         try {
             server = new LocalCommandServer(LocalCommandServer.PORT,
-                request -> insertDevice(request, track, device, position.get()), masterDevices::set);
+                request -> insertDevice(request, track, device, position.get()),
+                masterDevices::set, chain);
             host.println("External commands listening on 127.0.0.1:" + server.port());
-            scheduleRequests(server);
+            scheduleRequests(server, chain);
         } catch (IOException e) {
             report("External commands unavailable on 127.0.0.1:" + LocalCommandServer.PORT + " | " + e.getMessage());
         }
     }
 
-    private void scheduleRequests(LocalCommandServer activeServer) {
+    private void scheduleRequests(LocalCommandServer activeServer, ChainControl chain) {
         getHost().scheduleTask(() -> {
             if (server == activeServer) {
+                chain.tick();
                 activeServer.processPendingRequest();
-                scheduleRequests(activeServer);
+                scheduleRequests(activeServer, chain);
             }
         }, REQUEST_INTERVAL_MS);
     }

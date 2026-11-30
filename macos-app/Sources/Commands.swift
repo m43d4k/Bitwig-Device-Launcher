@@ -115,6 +115,40 @@ struct DeviceSetCommand {
     }
 }
 
+enum ChainCommand: String {
+    case advance = "chain"
+    case cancel = "chain/cancel"
+    case status = "chain/status"
+
+    static let activityName = "Chain"
+    static let waitingPrefix = "accepted chain_waiting "
+
+    init?(url: URL) {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme == LauncherCommand.scheme, components.host == "device",
+              components.percentEncodedQuery == nil, components.fragment == nil, components.user == nil,
+              components.password == nil, components.port == nil, components.percentEncodedPath.hasPrefix("/"),
+              let command = Self(rawValue: String(components.percentEncodedPath.dropFirst())),
+              command != .status else { return nil }
+        self = command
+    }
+
+    func send(baseURL: URL = ControllerClient.baseURL) async throws -> CommandReply {
+        try await ControllerClient.post(
+            to: baseURL.appendingPathComponent("device/\(rawValue)"), body: "", headers: [:]
+        ) { message in
+            switch self {
+            case .advance:
+                return message.hasPrefix(Self.waitingPrefix) || message.hasPrefix("accepted chain_completed count=")
+            case .cancel:
+                return message == "accepted chain_cancelled"
+            case .status:
+                return message == "accepted chain_idle" || message.hasPrefix(Self.waitingPrefix)
+            }
+        }
+    }
+}
+
 enum LauncherCommand {
     static let scheme = "bitwig-device-launcher"
 
@@ -131,7 +165,7 @@ enum LauncherCommand {
                 return 0
             }
             if arguments.first == "device" {
-                return try await setDevice(arguments.dropFirst())
+                return try await runDeviceCommand(arguments.dropFirst())
             }
             guard arguments.count == 5, arguments[0] == "insert" else { throw usage }
             let options = [arguments[1], arguments[3]]
@@ -157,7 +191,25 @@ enum LauncherCommand {
         }
     }
 
-    private static func setDevice(_ arguments: ArraySlice<String>) async throws -> Int32 {
+    private static func runDeviceCommand(_ arguments: ArraySlice<String>) async throws -> Int32 {
+        if arguments.first == "chain" {
+            let command: ChainCommand
+            switch Array(arguments.dropFirst()) {
+            case []: command = .advance
+            case ["cancel"]: command = .cancel
+            default: throw usage
+            }
+            do {
+                let reply = try await command.send()
+                if reply.accepted, reply.message.hasPrefix(ChainCommand.waitingPrefix) {
+                    try await openChainDisplay()
+                }
+                return report(reply, for: ChainCommand.activityName)
+            } catch {
+                return report(CommandReply(message: error.localizedDescription, accepted: false),
+                              for: ChainCommand.activityName)
+            }
+        }
         guard arguments.first == "set" else { throw usage }
         var pairs = arguments.dropFirst().makeIterator()
         var options: [(String, String?)] = []
@@ -167,6 +219,17 @@ enum LauncherCommand {
         }
         guard let command = DeviceSetCommand(options: options) else { throw usage }
         return report(try await command.send(), for: command.name)
+    }
+
+    private static func openChainDisplay() async throws {
+        guard let bundleID = Bundle.main.bundleIdentifier,
+              !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                  .contains(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+                      && !$0.isTerminated }) else { return }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        configuration.environment = ["DEVICE_LAUNCHER_BACKGROUND_START": "1"]
+        _ = try await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration)
     }
 
     private static func report(_ reply: CommandReply, for name: String) -> Int32 {
@@ -188,6 +251,7 @@ enum LauncherCommand {
             Usage: DeviceLauncher show | toggle | insert --format <bitwig-native|vst3|clap|vst2|bitwig-preset> --device-id <ID or .bwpreset filename>
                    DeviceLauncher device set --track master --name <display name> [--enabled <on|off>] [--window <show|hide>]
                    Specify at least one of --enabled or --window.
+                   DeviceLauncher device chain [cancel]
             """)
     }
 }

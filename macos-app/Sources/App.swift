@@ -34,7 +34,11 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
     private var insertionFailed = false
     private var ready = false
     private var pendingURLs: [URL] = []
-    private var deviceSetTask: Task<Void, Never>?
+    private var deviceCommandTask: Task<Void, Never>?
+    private var chainStatusTask: Task<Void, Never>?
+    private var chainStartName: String?
+    private var chainWaitingPanel: ChainWaitingPanel?
+    private var lastChainActivity: Date?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         bitwigRunning = bitwig != nil
@@ -49,6 +53,8 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
                               name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         workspace.addObserver(self, selector: #selector(bitwigChanged(_:)),
                               name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(frontApplicationChanged(_:)),
+                              name: NSWorkspace.didActivateApplicationNotification, object: nil)
         do {
             activityObservation = try activity.observe { [weak self] in self?.refreshActivity() }
             refreshActivity()
@@ -59,13 +65,15 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         if let configured = LibraryStore.configured {
             do { try switchLibrary(to: configured) }
             catch { log(error.localizedDescription, failed: true) }
-        } else {
+        } else if ProcessInfo.processInfo.environment["DEVICE_LAUNCHER_BACKGROUND_START"] != "1"
+            && !pendingURLs.contains(where: { ChainCommand(url: $0) != nil }) {
             chooseLibrary()
         }
         ready = true
         let urls = pendingURLs
         pendingURLs.removeAll()
         for url in urls { handle(url) }
+        refreshChainStatus()
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -98,11 +106,15 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
                 log(error.localizedDescription, failed: true)
             }
         case "device":
-            guard let command = DeviceSetCommand(url: url) else {
-                log("Invalid device set URL. Specify track=master, name, and enabled or window.", failed: true)
+            if let command = ChainCommand(url: url) {
+                runChainCommand(command)
                 return
             }
-            setDevice(command)
+            guard let command = DeviceSetCommand(url: url) else {
+                log("Invalid device URL. Use /chain, /chain/cancel or /set with track=master, name, and enabled or window.", failed: true)
+                return
+            }
+            runDeviceCommand(command)
         default: break
         }
     }
@@ -141,6 +153,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
               app.bundleIdentifier == Self.bitwigID else { return }
         bitwigRunning = notification.name == NSWorkspace.didLaunchApplicationNotification
         log(bitwigRunning ? "Bitwig Studio started." : "Bitwig Studio closed.", failed: false)
+        refreshChainStatus()
     }
 
     private func updateIcon() {
@@ -165,6 +178,11 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
     private func refreshActivity() {
         guard let entries = try? activity.recent(), let latest = entries.first else { return }
         recentMessages = entries.map { String($0.message.prefix(160)) }
+        if let entry = entries.first(where: { $0.message.hasPrefix("\(ChainCommand.activityName) · ") }),
+           entry.timestamp >= sessionStartedAt, entry.timestamp != lastChainActivity {
+            lastChainActivity = entry.timestamp
+            refreshChainStatus()
+        }
         guard latest.timestamp >= sessionStartedAt else { return }
         insertionFailed = latest.failed
         updateIcon()
@@ -237,9 +255,9 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         }
     }
 
-    private func setDevice(_ command: DeviceSetCommand) {
-        let previous = deviceSetTask
-        deviceSetTask = Task { [weak self] in
+    private func runDeviceCommand(_ command: DeviceSetCommand) {
+        let previous = deviceCommandTask
+        deviceCommandTask = Task { [weak self] in
             await previous?.value
             do {
                 let reply = try await command.send()
@@ -248,6 +266,59 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
                 self?.log("\(command.name) · \(error.localizedDescription)", failed: true)
             }
         }
+    }
+
+    private func runChainCommand(_ command: ChainCommand) {
+        let previous = deviceCommandTask
+        deviceCommandTask = Task { [weak self] in
+            await previous?.value
+            do {
+                let reply = try await command.send()
+                self?.log("\(ChainCommand.activityName) · \(reply.message)", failed: !reply.accepted)
+            } catch {
+                self?.log("\(ChainCommand.activityName) · \(error.localizedDescription)", failed: true)
+            }
+        }
+    }
+
+    private func refreshChainStatus() {
+        chainStatusTask?.cancel()
+        guard bitwigRunning else {
+            chainStartName = nil
+            updateChainWaitingPanel()
+            return
+        }
+        chainStatusTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let reply = try? await ChainCommand.status.send()
+                guard !Task.isCancelled, let self else { return }
+                if let reply, reply.accepted, reply.message.hasPrefix(ChainCommand.waitingPrefix) {
+                    self.chainStartName = String(reply.message.dropFirst(ChainCommand.waitingPrefix.count))
+                } else {
+                    self.chainStartName = nil
+                }
+                self.updateChainWaitingPanel()
+                guard self.chainStartName != nil else { return }
+                try? await Task.sleep(for: .milliseconds(750))
+            }
+        }
+    }
+
+    @objc private func frontApplicationChanged(_ notification: Notification) {
+        updateChainWaitingPanel()
+    }
+
+    private func updateChainWaitingPanel() {
+        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.bitwigID,
+              let chainStartName else {
+            chainWaitingPanel?.orderOut(nil)
+            return
+        }
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+            ?? NSScreen.main else { return }
+        let panel = chainWaitingPanel ?? ChainWaitingPanel()
+        chainWaitingPanel = panel
+        panel.show(start: chainStartName, on: screen)
     }
 
     @objc private func showEditor() {

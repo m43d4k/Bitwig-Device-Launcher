@@ -7,6 +7,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -22,6 +23,7 @@ final class LocalCommandServer implements AutoCloseable {
     static final int PORT = 43187;
     private static final String INSERT_PATH = "/insert/";
     private static final String SET_MASTER_PATH = "/device/set/master";
+    private static final String CHAIN_PATH = "/device/chain";
     private static final String CLIENT_HEADER = "X-Bitwig-Device-Launcher";
     private static final String POSITION_HEADER = "X-Bitwig-Device-Launcher-Position";
     private static final String ENABLED_HEADER = "X-Bitwig-Device-Launcher-Enabled";
@@ -31,19 +33,22 @@ final class LocalCommandServer implements AutoCloseable {
     private record Reply(int status, String message) {}
 
     private final HttpServer server;
-    private final ArrayBlockingQueue<FutureTask<Reply>> pending = new ArrayBlockingQueue<>(1);
+    private final ArrayBlockingQueue<FutureTask<CompletableFuture<Reply>>> pending = new ArrayBlockingQueue<>(1);
     private final Function<DeviceInsertion, InsertionResult> insert;
     private final Function<DeviceSet, MasterDeviceControl.Result> set;
+    private final ChainControl chain;
 
     LocalCommandServer(
         int port, Function<DeviceInsertion, InsertionResult> insert,
-        Function<DeviceSet, MasterDeviceControl.Result> set
+        Function<DeviceSet, MasterDeviceControl.Result> set, ChainControl chain
     ) throws IOException {
         this.insert = insert;
         this.set = set;
+        this.chain = chain;
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 1);
         server.createContext(INSERT_PATH, this::handleCommand);
         server.createContext(SET_MASTER_PATH, this::handleCommand);
+        server.createContext(CHAIN_PATH, this::handleCommand);
         server.start();
     }
 
@@ -73,16 +78,28 @@ final class LocalCommandServer implements AutoCloseable {
 
             String path = exchange.getRequestURI().getRawPath();
             boolean insertion = path.startsWith(INSERT_PATH);
-            Callable<Reply> action;
+            ChainControl.Command chainCommand = switch (path) {
+                case CHAIN_PATH -> ChainControl.Command.ADVANCE;
+                case CHAIN_PATH + "/cancel" -> ChainControl.Command.CANCEL;
+                case CHAIN_PATH + "/status" -> ChainControl.Command.STATUS;
+                default -> null;
+            };
+            Callable<CompletableFuture<Reply>> action;
             try {
-                if (insertion) {
+                if (chainCommand != null) {
+                    if (!readBody(exchange, "unexpected_chain_body").isEmpty()) {
+                        throw new IllegalArgumentException("unexpected_chain_body");
+                    }
+                    action = () -> chain.request(chainCommand)
+                        .thenApply(reply -> new Reply(reply.status(), reply.message()));
+                } else if (insertion) {
                     DeviceInsertion command = readInsertion(exchange);
-                    action = () -> insertionReply(insert.apply(command));
+                    action = () -> CompletableFuture.completedFuture(insertionReply(insert.apply(command)));
                 } else if (SET_MASTER_PATH.equals(path)) {
                     var headers = exchange.getRequestHeaders();
                     DeviceSet command = DeviceSet.parse(readBody(exchange, "invalid_device_name"),
                         headers.getFirst(ENABLED_HEADER), headers.getFirst(WINDOW_HEADER));
-                    action = () -> deviceSetReply(set.apply(command));
+                    action = () -> CompletableFuture.completedFuture(deviceSetReply(set.apply(command)));
                 } else {
                     respond(exchange, 404, "error unknown_command");
                     return;
@@ -99,14 +116,20 @@ final class LocalCommandServer implements AutoCloseable {
             }
 
             try {
-                Reply reply = request.get(2, TimeUnit.SECONDS);
+                CompletableFuture<Reply> response = request.get(chainCommand == null ? 2 : 1, TimeUnit.SECONDS);
+                Reply reply = response.get(chainCommand == null ? 0 : 3500, TimeUnit.MILLISECONDS);
                 respond(exchange, reply.status(), reply.message());
             } catch (TimeoutException e) {
                 request.cancel(false);
                 respond(exchange, 504, "error controller_timeout result_unknown");
             } catch (ExecutionException e) {
-                respond(exchange, 500, insertion
-                    ? "error insertion_request_failed" : "error device_set_failed result_unknown");
+                String message = switch (path) {
+                    case SET_MASTER_PATH -> "error device_set_failed result_unknown";
+                    case CHAIN_PATH, CHAIN_PATH + "/cancel", CHAIN_PATH + "/status" ->
+                        "error chain_command_failed result_unknown";
+                    default -> "error insertion_request_failed";
+                };
+                respond(exchange, 500, message);
             } catch (InterruptedException e) {
                 request.cancel(false);
                 Thread.currentThread().interrupt();

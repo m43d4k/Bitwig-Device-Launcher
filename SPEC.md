@@ -58,6 +58,7 @@ PNG画像を使用した視覚的なデバイス選択と、外部コマンド�
 - ランチャーの表示・非表示の切り替え
 - 登録済みデバイスの直接挿入
 - 挿入済みプラグインのオン・オフとウィンドウの表示・非表示
+- Bitwigで指定した連続範囲のデバイスを新しい `Chain` にまとめる
 
 直接挿入では、登録済みのデバイス形式とデバイスIDの組み合わせを指定する。
 たとえば、VST3デバイスは `insert --format vst3 --device-id <ID>` で指定する。
@@ -106,6 +107,26 @@ open -g 'bitwig-device-launcher://device/set?track=master&name=Check%20EQ&enable
 
 Controller Extensionが変更を要求した時点で、要求を受理したことと操作結果が未確認であることを返す。
 URL経由ではController Extensionの応答をメニューバーのアクティビティログに表示する。`open` の終了ステータスはURLの受け渡し結果を示す。
+
+### デバイスをChainにまとめる
+
+Bitwigのデバイスパネルで範囲の先頭をクリックし、`device chain` を実行する。
+Controller Extensionが開始位置を記録し、macOSアプリが「末尾を選んで、もう一度実行してください」と待機表示を出す。表示中もBitwigでデバイスを選択できる。
+
+範囲の末尾をクリックして同じ `device chain` を実行すると、両端を含む連続範囲を元の順序で1つの `Chain` に移動する。`Chain` は範囲の先頭の位置に置く。
+同じデバイスを両端に指定した場合、対象は1個とする。先頭と末尾は同じデバイスチェーン内で左から右へ指定する。
+各コマンドは応答後に終了し、開始位置はController Extensionが保持する。
+
+開始位置を記録してから元のデバイス列が変わった場合は、記録を破棄する。先頭を含むデバイスチェーンが128件を超える場合は対象外とする。
+2回目の実行時に対象の範囲を確認できなければ移動せず、理由を返す。移動後は新しい `Chain` の中身と元のデバイス列を読み戻し、確認できた場合に成功を返す。結果を確認できない場合は、その旨を返す。
+`device chain cancel` は開始位置を破棄し、待機表示を閉じる。キーを割り当てる場合は、BetterTouchToolなどの呼び出し元が担当する。
+
+macOSのURLスキームでも同じ操作を呼び出せる。
+
+```bash
+open -g 'bitwig-device-launcher://device/chain'
+open -g 'bitwig-device-launcher://device/chain/cancel'
+```
 
 ## Bitwigとの連携
 
