@@ -12,6 +12,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import com.sun.net.httpserver.HttpExchange;
@@ -57,16 +58,19 @@ final class LocalCommandServer implements AutoCloseable {
     private final Function<DeviceSet, MasterDeviceControl.Result> set;
     private final Function<String, MasterDeviceControl.Result> toggle;
     private final ChainControl chain;
+    private final Consumer<Runnable> scheduleOnController;
+    private volatile boolean closed;
 
     LocalCommandServer(
         int port, Function<DeviceInsertion, InsertionResult> insert,
         Function<DeviceSet, MasterDeviceControl.Result> set, Function<String, MasterDeviceControl.Result> toggle,
-        ChainControl chain
+        ChainControl chain, Consumer<Runnable> scheduleOnController
     ) throws IOException {
         this.insert = insert;
         this.set = set;
         this.toggle = toggle;
         this.chain = chain;
+        this.scheduleOnController = scheduleOnController;
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 1);
         server.createContext(INSERT_PATH, this::handleCommand);
         server.createContext(SET_MASTER_PATH, this::handleCommand);
@@ -77,14 +81,6 @@ final class LocalCommandServer implements AutoCloseable {
 
     int port() {
         return server.getAddress().getPort();
-    }
-
-    // Called from a scheduled controller callback so all Bitwig API calls stay on that thread.
-    void processPendingRequest() {
-        var request = pending.poll();
-        if (request != null) {
-            request.run();
-        }
     }
 
     private void handleCommand(HttpExchange exchange) throws IOException {
@@ -164,6 +160,18 @@ final class LocalCommandServer implements AutoCloseable {
         }
 
         try {
+            try {
+                scheduleOnController.accept(() -> {
+                    if (!closed && pending.remove(request)) {
+                        request.run();
+                    }
+                });
+            } catch (RuntimeException e) {
+                request.cancel(false);
+                respond(exchange, 503, "error controller_dispatch_failed result_unknown");
+                return;
+            }
+
             CompletableFuture<Reply> response = request.get(route.dispatchTimeoutMillis(), TimeUnit.MILLISECONDS);
             Reply reply = response.get(route.replyTimeoutMillis(), TimeUnit.MILLISECONDS);
             if (reply.waitingMillis() > 0) {
@@ -233,6 +241,7 @@ final class LocalCommandServer implements AutoCloseable {
 
     @Override
     public void close() {
+        closed = true;
         server.stop(0);
     }
 }

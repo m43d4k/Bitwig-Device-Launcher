@@ -18,13 +18,13 @@ public final class InsertionTestExtension extends ControllerExtension {
     private static final String CATEGORY = "Insertion Test";
     private static final String END = "End";
     private static final String RIGHT = "Right";
-    private static final long REQUEST_INTERVAL_MS = 100;
 
     enum InsertionResult {
         RIGHT, END, NO_TRACK, PINNED
     }
 
     private LocalCommandServer server;
+    private ChainControl chain;
 
     InsertionTestExtension(InsertionTestDefinition definition, ControllerHost host) {
         super(definition, host);
@@ -51,26 +51,15 @@ public final class InsertionTestExtension extends ControllerExtension {
             .addSignalObserver(() -> insertDevice(EQ_PLUS, track, device, position.get()));
 
         var masterDevices = new MasterDeviceControl(host.createMasterTrack(0));
-        var chain = new ChainControl(host, track, device);
+        chain = new ChainControl(host, track, device);
         try {
             server = new LocalCommandServer(LocalCommandServer.PORT,
                 request -> insertDevice(request, track, device, position.get()),
-                masterDevices::set, masterDevices::toggle, chain);
+                masterDevices::set, masterDevices::toggle, chain, task -> host.scheduleTask(task, 0));
             host.println("External commands listening on 127.0.0.1:" + server.port());
-            scheduleRequests(server, chain);
         } catch (IOException e) {
             report("External commands unavailable on 127.0.0.1:" + LocalCommandServer.PORT + " | " + e.getMessage());
         }
-    }
-
-    private void scheduleRequests(LocalCommandServer activeServer, ChainControl chain) {
-        getHost().scheduleTask(() -> {
-            if (server == activeServer) {
-                chain.tick();
-                activeServer.processPendingRequest();
-                scheduleRequests(activeServer, chain);
-            }
-        }, REQUEST_INTERVAL_MS);
     }
 
     private InsertionResult insertDevice(
@@ -112,6 +101,10 @@ public final class InsertionTestExtension extends ControllerExtension {
         if (server != null) {
             server.close();
             server = null;
+        }
+        if (chain != null) {
+            chain.stop();
+            chain = null;
         }
     }
 

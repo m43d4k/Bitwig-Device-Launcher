@@ -20,6 +20,7 @@ import com.bitwig.extension.controller.api.SpecificDevice;
 final class ChainControl {
     private static final UUID CHAIN_ID = UUID.fromString("c86d21fb-d544-4daf-a1bf-57de22aa320c");
     private static final int MAX_DEVICES = 128;
+    private static final long PROGRESS_INTERVAL_MS = 100;
     private static final long WAIT_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(10);
     private static final long STAGE_TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(650);
 
@@ -214,11 +215,15 @@ final class ChainControl {
         return begin(new Grouping(start, position), () -> anchor.beforeDeviceInsertionPoint().insertBitwigDevice(CHAIN_ID));
     }
 
-    void tick() {
-        if (!(state instanceof Running operation)) {
-            expireWaiting();
-            return;
-        }
+    private void scheduleProgress(Running operation) {
+        host.scheduleTask(() -> {
+            if (state == operation) {
+                checkProgress(operation);
+            }
+        }, PROGRESS_INTERVAL_MS);
+    }
+
+    private void checkProgress(Running operation) {
         try {
             boolean timedOut = System.nanoTime() >= operation.deadline();
             switch (operation) {
@@ -232,6 +237,9 @@ final class ChainControl {
                         case REMOVING_EMPTY_CHAIN -> checkRemoval(grouping, timedOut);
                     }
                 }
+            }
+            if (state == operation) {
+                scheduleProgress(operation);
             }
         } catch (RuntimeException e) {
             reportException(operation, e);
@@ -250,6 +258,7 @@ final class ChainControl {
             && selectionAtAnchor.get() && start.original().equals(snapshot(source))) {
             var waiting = new Waiting(start, System.nanoTime() + WAIT_TIMEOUT_NANOS);
             state = waiting;
+            scheduleExpiry(waiting);
             pinning.reply().complete(waitingReply(waiting));
         } else if (timedOut) {
             finish(pinning, Reply.conflict("chain_start_unavailable"));
@@ -367,10 +376,24 @@ final class ChainControl {
         }
     }
 
+    private void scheduleExpiry(Waiting waiting) {
+        long remainingNanos = waiting.deadline() - System.nanoTime();
+        long delay = Math.max(1, TimeUnit.NANOSECONDS.toMillis(remainingNanos - 1) + 1);
+        host.scheduleTask(() -> {
+            if (state == waiting) {
+                expireWaiting();
+                if (state == waiting) {
+                    scheduleExpiry(waiting);
+                }
+            }
+        }, delay);
+    }
+
     private CompletableFuture<Reply> begin(Running operation, Runnable action) {
         state = operation;
         try {
             action.run();
+            scheduleProgress(operation);
         } catch (RuntimeException e) {
             reportException(operation, e);
         }
@@ -391,6 +414,14 @@ final class ChainControl {
         state = Idle.INSTANCE;
         anchor.isPinned().set(false);
         container.isPinned().set(false);
+    }
+
+    void stop() {
+        if (state instanceof Running operation) {
+            finish(operation, new Reply(503, "error controller_stopped result_unknown"));
+        } else if (state instanceof Waiting) {
+            reset();
+        }
     }
 
     private static void observe(DeviceBank bank) {
