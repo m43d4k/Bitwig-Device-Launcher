@@ -5,6 +5,7 @@ import static dev.devicelauncher.DeviceBankSnapshot.snapshot;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -27,6 +28,12 @@ final class VerifiedInsertion {
     private static final long WINDOW_TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(1_250);
 
     record Step(DeviceInsertion request, boolean collapse, boolean hideWindow) {}
+    record Failure(String stage, String reason, boolean requested, int confirmed) {}
+    record Report(List<InsertionResult> results, Failure failure) {
+        static Report beforeInsertion(InsertionResult result, String stage, String reason) {
+            return new Report(List.of(result), new Failure(stage, reason, false, 0));
+        }
+    }
 
     private enum Phase {
         TARGET, INSERTION, COLLAPSE, WINDOW
@@ -37,13 +44,16 @@ final class VerifiedInsertion {
         final String trackId;
         final boolean right;
         final DeviceBank bank;
-        final CompletableFuture<List<InsertionResult>> reply = new CompletableFuture<>();
+        final CompletableFuture<Report> reply = new CompletableFuture<>();
         final List<InsertionResult> results = new ArrayList<>();
         Phase phase = Phase.TARGET;
         long deadline = System.nanoTime() + TIMEOUT_NANOS;
         long observeWindowsUntil;
         boolean pinRequested;
         boolean subscribed;
+        boolean insertionRequested;
+        int confirmedInsertions;
+        String targetWait = "target_not_ready";
         int firstIndex;
         List<DeviceState> chain;
 
@@ -68,6 +78,15 @@ final class VerifiedInsertion {
                 case INSERTION -> InsertionResult.INSERTION_UNVERIFIED;
                 case COLLAPSE -> InsertionResult.COLLAPSE_UNVERIFIED;
                 case WINDOW -> InsertionResult.WINDOW_HIDE_UNVERIFIED;
+            };
+        }
+
+        String waitingFor() {
+            return switch (phase) {
+                case TARGET -> targetWait;
+                case INSERTION -> "insertion_readback_unconfirmed";
+                case COLLAPSE -> "collapse_readback_unconfirmed";
+                case WINDOW -> "window_readback_unconfirmed";
             };
         }
     }
@@ -109,18 +128,18 @@ final class VerifiedInsertion {
         }
     }
 
-    CompletableFuture<InsertionResult> insert(DeviceInsertion request, boolean right, boolean collapse) {
-        return insertBatch(List.of(new Step(request, collapse, false)), right)
-            .thenApply(List::getFirst);
+    CompletableFuture<Report> insert(DeviceInsertion request, boolean right, boolean collapse) {
+        return insertBatch(List.of(new Step(request, collapse, false)), right);
     }
 
-    CompletableFuture<List<InsertionResult>> insertBatch(List<Step> steps, boolean right) {
+    CompletableFuture<Report> insertBatch(List<Step> steps, boolean right) {
         if (pending != null) {
-            return CompletableFuture.completedFuture(List.of(InsertionResult.BUSY));
+            return CompletableFuture.completedFuture(Report.beforeInsertion(InsertionResult.BUSY, "target", "controller_busy"));
         }
         String trackId = track.channelId().get();
         if (trackId.isBlank()) {
-            return CompletableFuture.completedFuture(List.of(InsertionResult.TARGET_UNAVAILABLE));
+            return CompletableFuture.completedFuture(
+                Report.beforeInsertion(InsertionResult.TARGET_UNAVAILABLE, "target", "track_id_unavailable"));
         }
         var operation = new Operation(steps, trackId, right, right ? siblings : trackDevices);
         pending = operation;
@@ -130,7 +149,7 @@ final class VerifiedInsertion {
 
     void stop() {
         if (pending != null) {
-            fail(pending, pending.unverified());
+            fail(pending, pending.unverified(), "extension_stopped");
         }
     }
 
@@ -144,7 +163,8 @@ final class VerifiedInsertion {
             boolean windowPhase = operation.phase == Phase.WINDOW;
             boolean ready = sameTrack && (operation.phase == Phase.TARGET || sameAnchor(operation));
             if (!sameTrack || (windowPhase ? !ready : now - operation.deadline >= 0)) {
-                fail(operation, operation.unverified());
+                String reason = !sameTrack ? "track_changed" : !ready ? "anchor_unavailable" : operation.waitingFor();
+                fail(operation, operation.unverified(), reason);
             } else if (ready) {
                 switch (operation.phase) {
                     case TARGET -> prepareAndInsert(operation);
@@ -158,7 +178,7 @@ final class VerifiedInsertion {
             }
         } catch (RuntimeException e) {
             host.println("Insertion " + operation.phase + " failed: " + e);
-            fail(operation, operation.unverified());
+            fail(operation, operation.unverified(), "controller_operation_failed");
         }
     }
 
@@ -170,7 +190,9 @@ final class VerifiedInsertion {
     private void prepareAndInsert(Operation operation) {
         if (operation.right) {
             if (!operation.pinRequested) {
+                operation.targetWait = "previous_anchor_release_pending";
                 if (!anchor.isPinned().get()) {
+                    operation.targetWait = "anchor_pin_pending";
                     operation.pinRequested = true;
                     anchor.selectDevice(selection);
                     anchor.isPinned().set(true);
@@ -178,30 +200,36 @@ final class VerifiedInsertion {
                 return;
             }
             if (!anchor.exists().get() || !anchor.isPinned().get()) {
+                operation.targetWait = "anchor_pin_pending";
                 return;
             }
             // The bank can still exist after its previous device entries have detached.
             if (!operation.subscribed) {
+                operation.targetWait = "sibling_bank_detach_pending";
                 if (!firstSiblingExists.get()) {
+                    operation.targetWait = "sibling_bank_attach_pending";
                     operation.subscribed = true;
                     operation.bank.subscribe();
                 }
                 return;
             }
             if (!firstSiblingExists.get()) {
+                operation.targetWait = "sibling_bank_attach_pending";
                 return;
             }
         }
         if (operation.bank.itemCount().get() > operation.bank.getSizeOfBank() - operation.steps.size()) {
-            fail(operation, InsertionResult.CHAIN_TOO_LARGE);
+            fail(operation, InsertionResult.CHAIN_TOO_LARGE, "chain_capacity_exceeded");
             return;
         }
         List<DeviceState> before = snapshot(operation.bank);
         if (before == null) {
+            operation.targetWait = "chain_snapshot_unavailable";
             return;
         }
         int index = operation.right ? insertionIndexAfterAnchor(before.size()) : before.size();
         if (index < 0) {
+            operation.targetWait = "anchor_not_in_sibling_bank";
             return;
         }
 
@@ -221,11 +249,13 @@ final class VerifiedInsertion {
 
     private void insertNext(Operation operation) {
         operation.phase = Phase.INSERTION;
+        operation.insertionRequested = false;
         var target = track.endOfDeviceChainInsertionPoint();
         if (operation.right) {
             var previous = operation.results.isEmpty() ? anchor : operation.bank.getItemAt(operation.index() - 1);
             target = previous.afterDeviceInsertionPoint();
         }
+        operation.insertionRequested = true;
         operation.step().request().insert().accept(target);
     }
 
@@ -243,6 +273,7 @@ final class VerifiedInsertion {
         }
 
         operation.chain = devices;
+        operation.confirmedInsertions++;
         if (operation.step().collapse()) {
             operation.phase = Phase.COLLAPSE;
             operation.bank.getItemAt(index).isExpanded().set(false);
@@ -274,7 +305,7 @@ final class VerifiedInsertion {
         boolean expired = now - operation.deadline >= 0;
         if (!operation.chain.equals(snapshot(operation.bank))) {
             if (expired) {
-                fail(operation, InsertionResult.WINDOW_HIDE_UNVERIFIED);
+                fail(operation, InsertionResult.WINDOW_HIDE_UNVERIFIED, "chain_snapshot_changed");
             }
             return;
         }
@@ -283,7 +314,7 @@ final class VerifiedInsertion {
         if (window.get()) {
             window.set(false);
             if (expired) {
-                fail(operation, InsertionResult.WINDOW_HIDE_UNVERIFIED);
+                fail(operation, InsertionResult.WINDOW_HIDE_UNVERIFIED, "window_still_open");
             }
         } else if (now - operation.observeWindowsUntil >= 0) {
             advance(operation);
@@ -293,7 +324,7 @@ final class VerifiedInsertion {
     private void advance(Operation operation) {
         operation.results.add(confirmedResult(operation));
         if (operation.results.size() == operation.steps.size()) {
-            complete(operation);
+            complete(operation, null);
         } else {
             operation.deadline = System.nanoTime() + TIMEOUT_NANOS;
             insertNext(operation);
@@ -307,13 +338,15 @@ final class VerifiedInsertion {
         return operation.right ? InsertionResult.RIGHT_INSERTED : InsertionResult.END_INSERTED;
     }
 
-    private void fail(Operation operation, InsertionResult result) {
+    private void fail(Operation operation, InsertionResult result, String reason) {
+        var failure = new Failure(operation.phase.name().toLowerCase(Locale.ROOT), reason,
+            operation.insertionRequested, operation.confirmedInsertions);
         operation.results.add(result);
-        complete(operation);
+        complete(operation, failure);
     }
 
-    private void complete(Operation operation) {
-        finish(operation, () -> operation.reply.complete(List.copyOf(operation.results)));
+    private void complete(Operation operation, Failure failure) {
+        finish(operation, () -> operation.reply.complete(new Report(List.copyOf(operation.results), failure)));
     }
 
     private void finish(Operation operation, Runnable reply) {

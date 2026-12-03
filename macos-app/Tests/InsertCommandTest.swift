@@ -6,6 +6,7 @@ private final class ControllerStub: URLProtocol {
     static var status = 202
     static var body = ""
     static var error: URLError?
+    static var headers: [String: String] = [:]
     static var deferResponse: ((ControllerStub) -> Void)?
 
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "controller.test" }
@@ -40,7 +41,8 @@ private final class ControllerStub: URLProtocol {
             client?.urlProtocol(self, didFailWithError: error)
             return
         }
-        let response = HTTPURLResponse(url: request.url!, statusCode: Self.status, httpVersion: nil, headerFields: nil)!
+        let response = HTTPURLResponse(url: request.url!, statusCode: Self.status, httpVersion: nil,
+                                       headerFields: Self.headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(Self.body.utf8))
         client?.urlProtocolDidFinishLoading(self)
@@ -48,12 +50,13 @@ private final class ControllerStub: URLProtocol {
 
     override func stopLoading() {}
 
-    static func respond(_ body: String, status: Int = 202, error: URLError? = nil) {
+    static func respond(_ body: String, status: Int = 202, error: URLError? = nil, headers: [String: String] = [:]) {
         requests = []
         payloads = []
         self.status = status
         self.body = body
         self.error = error
+        self.headers = headers
         deferResponse = nil
     }
 }
@@ -80,6 +83,7 @@ struct InsertCommandTest {
 
         let activity = ActivityLog(directory: folder.appendingPathComponent("Activity"))
         try await waitForCLIReply(store, activity)
+        try await insertionFailureActivity(store, activity)
         try await waitRequests(library, store)
 
         for (options, route, payload, reply) in [
@@ -188,15 +192,56 @@ struct InsertCommandTest {
             let code = await cli.value
             precondition(code == expectedCode)
             let loggedReply = try activity.recent().first
-            precondition(loggedReply?.message == "A · \(body)" && loggedReply?.failed == (expectedCode != 0))
+            precondition(loggedReply?.message.contains("A · \(body)") == true
+                && loggedReply?.failed == (expectedCode != 0))
+            if expectedCode == 0 {
+                precondition(loggedReply?.message == "A · \(body)")
+            }
         }
 
         ControllerStub.respond("", error: URLError(.timedOut))
         let code = await LauncherCommand.run(waitingArguments, store: store, baseURL: baseURL, activity: activity)
         precondition(code == 1)
         let timeoutReply = try activity.recent().first?.message
-        precondition(timeoutReply == "A · \(URLError(.timedOut).localizedDescription)")
+        precondition(timeoutReply?.contains("A · \(URLError(.timedOut).localizedDescription)") == true)
+        precondition(timeoutReply?.contains("stage=communication reason=communication_timeout") == true)
+        precondition(timeoutReply?.contains("request_sent=unknown confirmed_insertions=unknown") == true)
         precondition(ControllerStub.requests.first?.timeoutInterval == 5)
+    }
+
+    @MainActor
+    private static func insertionFailureActivity(_ store: LibraryStore, _ activity: ActivityLog) async throws {
+        let arguments = ["insert", "--format", "clap", "--device-id", "A", "B"]
+        let header = "X-Bitwig-Device-Launcher-Insertion-Diagnostic"
+        let diagnostic = "stage=target reason=sibling_bank_attach_pending request_sent=no confirmed_insertions=1"
+        ControllerStub.respond("accepted inserted position=End\nerror insertion_target_unavailable confirmed_insertions=1",
+                               status: 409, headers: [header: diagnostic])
+        let code = await LauncherCommand.run(arguments, store: store, baseURL: baseURL, activity: activity)
+        let entry = try activity.recent().first
+        precondition(code == 1 && entry?.failed == true)
+        precondition(entry?.message.contains(diagnostic) == true)
+        precondition(entry?.message.contains("target=Item 2 (clap \"B\")") == true)
+        precondition(entry?.message.contains("error insertion_target_unavailable confirmed_insertions=1") == true)
+        precondition(ControllerStub.requests.first?.value(
+            forHTTPHeaderField: "X-Bitwig-Device-Launcher-Insertion-Diagnostics"
+        ) == "1")
+
+        ControllerStub.respond("")
+        let invalidCode = await LauncherCommand.run(
+            arguments + ["UNKNOWN"], store: store, baseURL: baseURL, activity: activity
+        )
+        let invalid = try activity.recent().first
+        precondition(invalidCode == 1 && ControllerStub.requests.isEmpty)
+        precondition(invalid?.message.contains("stage=validation") == true)
+        precondition(invalid?.message.contains("request_sent=no confirmed_insertions=0") == true)
+        precondition(invalid?.message.contains("target=Item 3 (clap \"UNKNOWN\")") == true)
+
+        ControllerStub.respond("error controller_timeout result_unknown", status: 504)
+        let timeoutCode = await LauncherCommand.run(arguments, store: store, baseURL: baseURL, activity: activity)
+        let timeout = try activity.recent().first
+        precondition(timeoutCode == 1 && timeout?.failed == true)
+        precondition(timeout?.message.contains("stage=communication reason=controller_timeout") == true)
+        precondition(timeout?.message.contains("request_sent=unknown confirmed_insertions=unknown target=batch (2 items)") == true)
     }
 
     @MainActor

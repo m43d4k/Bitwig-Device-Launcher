@@ -13,6 +13,7 @@ import com.bitwig.extension.controller.api.InsertionPoint;
 import com.bitwig.extension.controller.api.PinnableCursorDevice;
 import com.bitwig.extension.controller.api.SettableEnumValue;
 
+import dev.devicelauncher.VerifiedInsertion.Report;
 import dev.devicelauncher.VerifiedInsertion.Step;
 
 public final class InsertionTestExtension extends ControllerExtension {
@@ -96,26 +97,31 @@ public final class InsertionTestExtension extends ControllerExtension {
         return destination;
     }
 
-    private CompletableFuture<InsertionResult> insertVerifiedDevice(
+    private CompletableFuture<Report> insertVerifiedDevice(
         DeviceInsertion request, CursorTrack track, PinnableCursorDevice device, String defaultPosition, boolean collapse
     ) {
         String position = request.position() == null ? defaultPosition : request.position();
         InsertionResult destination = destination(track, device, position);
         return switch (destination) {
             case RIGHT, END -> verifiedInsertion.insert(request, destination == InsertionResult.RIGHT, collapse);
-            default -> CompletableFuture.completedFuture(destination);
+            default -> CompletableFuture.completedFuture(rejectedDestination(destination));
         };
     }
 
-    private CompletableFuture<List<InsertionResult>> insertBatch(
+    private CompletableFuture<Report> insertBatch(
         List<Step> steps, CursorTrack track, PinnableCursorDevice device, String defaultPosition
     ) {
         String position = steps.getFirst().request().position();
         InsertionResult destination = destination(track, device, position == null ? defaultPosition : position);
         if (destination != InsertionResult.RIGHT && destination != InsertionResult.END) {
-            return CompletableFuture.completedFuture(List.of(destination));
+            return CompletableFuture.completedFuture(rejectedDestination(destination));
         }
         return verifiedInsertion.insertBatch(steps, destination == InsertionResult.RIGHT);
+    }
+
+    private static Report rejectedDestination(InsertionResult result) {
+        return Report.beforeInsertion(result, "target", result == InsertionResult.NO_TRACK
+            ? "no_selected_track" : "cursor_pinned");
     }
 
     private static InsertionResult destination(CursorTrack track, PinnableCursorDevice device, String position) {

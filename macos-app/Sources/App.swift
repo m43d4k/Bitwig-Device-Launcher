@@ -96,21 +96,25 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
             do {
                 command = try InsertCommand(url: url)
             } catch {
-                log(error.localizedDescription, failed: true)
+                log(InsertionDiagnosticError.activityMessage(for: error), failed: true)
                 return
             }
             guard let store else {
-                log("Open Device Launcher and choose the Bitwig My Library folder first.", failed: true)
+                let error = InsertionDiagnosticError.validation(
+                    "Open Device Launcher and choose the Bitwig My Library folder first.",
+                    reason: "library_not_configured", target: command.diagnosticTarget
+                )
+                log(error.activityMessage, failed: true)
                 return
             }
             let library = library
             Task {
                 do {
                     _ = try await command.run(library: library, store: store) { card, reply in
-                        log("\(card.title) · \(reply.message)", failed: !reply.accepted)
+                        log("\(card.title) · \(reply.activityMessage)", failed: !reply.accepted)
                     }
                 } catch {
-                    log(error.localizedDescription, failed: true)
+                    log(InsertionDiagnosticError.activityMessage(for: error), failed: true)
                 }
             }
         case "device":
@@ -135,7 +139,8 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         addMenuItem("Choose Bitwig My Library…", #selector(chooseLibrary))
         menu.addItem(.separator())
         for message in recentMessages.prefix(5) {
-            let item = NSMenuItem(title: message, action: nil, keyEquivalent: "")
+            let item = NSMenuItem(title: String(message.prefix(160)), action: nil, keyEquivalent: "")
+            if message.count > 160 { item.toolTip = message }
             item.isEnabled = false
             menu.addItem(item)
         }
@@ -185,7 +190,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
 
     private func refreshActivity() {
         guard let entries = try? activity.recent(), let latest = entries.first else { return }
-        recentMessages = entries.map { String($0.message.prefix(160)) }
+        recentMessages = entries.map(\.message)
         if let entry = entries.first(where: { $0.message.hasPrefix("\(ChainCommand.activityName) · ") }),
            entry.timestamp >= sessionStartedAt, entry.timestamp != lastChainActivity {
             lastChainActivity = entry.timestamp
@@ -260,7 +265,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         dismissLauncher()
         Task {
             let reply = await InsertionClient.insert(card: card, position: position, store: store, mode: mode)
-            log("\(card.title) · \(reply.message)", failed: !reply.accepted)
+            log("\(card.title) · \(reply.activityMessage)", failed: !reply.accepted)
         }
     }
 

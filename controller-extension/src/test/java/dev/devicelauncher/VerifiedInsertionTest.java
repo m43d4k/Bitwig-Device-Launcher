@@ -28,6 +28,8 @@ import com.bitwig.extension.controller.api.SettableBooleanValue;
 import com.bitwig.extension.controller.api.StringValue;
 
 import dev.devicelauncher.InsertionTestExtension.InsertionResult;
+import dev.devicelauncher.VerifiedInsertion.Failure;
+import dev.devicelauncher.VerifiedInsertion.Report;
 import dev.devicelauncher.VerifiedInsertion.Step;
 
 public final class VerifiedInsertionTest {
@@ -39,6 +41,8 @@ public final class VerifiedInsertionTest {
         orderedEnd();
         collapsedSingle();
         singleInsertionReplies();
+        reportsUnavailableTarget();
+        reportsFailedTargetAfterConfirmedInsertion();
         stopsAtFailure(InsertionResult.INSERTION_UNVERIFIED, "", "insertion_unverified result_unknown", 1);
         stopsAtFailure(InsertionResult.COLLAPSE_UNVERIFIED, "c", "collapse_unverified inserted", 2);
         stopsAtFailure(InsertionResult.WINDOW_HIDE_UNVERIFIED, "h", "window_hide_unverified inserted", 2);
@@ -53,7 +57,7 @@ public final class VerifiedInsertionTest {
         check(fixture.names().equals(List.of("X", "A", "B", "Y")), "order to the right");
         check(fixture.devices.get(1).open != hideWindow && fixture.devices.get(2).open, "only A's window");
         check(!hideWindow || fixture.windowClosedBeforeB, "A's window was still open when B was inserted");
-        check(reply.join().equals(List.of(InsertionResult.RIGHT_INSERTED, InsertionResult.RIGHT_INSERTED)),
+        check(reply.join().results().equals(List.of(InsertionResult.RIGHT_INSERTED, InsertionResult.RIGHT_INSERTED)),
             "right results");
     }
 
@@ -73,7 +77,7 @@ public final class VerifiedInsertionTest {
         fixture.selected = 2;
         var first = fixture.insertion.insert(step("A", true, false).request(), true, true);
         fixture.finish(first);
-        check(first.join() == InsertionResult.RIGHT_COLLAPSED, "first right insertion must succeed");
+        check(first.join().results().getFirst() == InsertionResult.RIGHT_COLLAPSED, "first right insertion must succeed");
         check(fixture.names().equals(List.of("A", "X", "A", "A", "Y")), "insert after the right A");
         var firstAdded = fixture.devices.get(3);
         check(fixture.devices.get(2) == rightAnchor && !firstAdded.expanded, "keep the selected A and fold the addition");
@@ -82,7 +86,7 @@ public final class VerifiedInsertionTest {
         fixture.selected = 0;
         var second = fixture.insertion.insert(step("A", true, false).request(), true, true);
         fixture.finish(second);
-        check(second.join() == InsertionResult.RIGHT_COLLAPSED, "second right insertion returned " + second.join());
+        check(second.join().results().getFirst() == InsertionResult.RIGHT_COLLAPSED, "second right insertion returned " + second.join());
         check(fixture.names().equals(List.of("A", "A", "X", "A", "A", "Y")), "insert after the left A");
         check(fixture.devices.get(0) == leftAnchor && fixture.devices.get(3) == rightAnchor
             && fixture.devices.get(4) == firstAdded && !fixture.devices.get(1).expanded, "preserve both A anchors");
@@ -90,7 +94,7 @@ public final class VerifiedInsertionTest {
         fixture.selected = 5;
         var third = fixture.insertion.insert(step("B", true, false).request(), true, true);
         fixture.finish(third);
-        check(third.join() == InsertionResult.RIGHT_COLLAPSED, "third right insertion returned " + third.join());
+        check(third.join().results().getFirst() == InsertionResult.RIGHT_COLLAPSED, "third right insertion returned " + third.join());
         check(fixture.names().equals(List.of("A", "A", "X", "A", "A", "Y", "B")), "insert a different device after Y");
     }
 
@@ -101,7 +105,8 @@ public final class VerifiedInsertionTest {
         var reply = fixture.insertion.insert(step("A", false, false).request(), true, false);
         fixture.selected = 0;
         fixture.finish(reply);
-        check(reply.join() == InsertionResult.RIGHT_INSERTED, "right insertion with stale position returned " + reply.join());
+        check(reply.join().results().getFirst() == InsertionResult.RIGHT_INSERTED,
+            "right insertion with stale position returned " + reply.join());
         check(fixture.names().equals(List.of("X", "Y", "A")) && fixture.devices.get(2).expanded,
             "use the original selection and preserve its new neighbor's display state");
     }
@@ -113,27 +118,37 @@ public final class VerifiedInsertionTest {
         fixture.tasks.removeFirst().run();
         check(!fixture.devices.getLast().expanded && !reply.isDone(), "collapse success waits for readback");
         fixture.finish(reply);
-        check(reply.join() == InsertionResult.END_COLLAPSED && !fixture.devices.getLast().expanded,
+        check(reply.join().results().getFirst() == InsertionResult.END_COLLAPSED && !fixture.devices.getLast().expanded,
             "single collapse confirmed");
     }
 
     private static void singleInsertionReplies() throws Exception {
         try (var server = new LocalCommandServer(0, request -> InsertionResult.END, (request, collapse) -> {
             check(collapse != request.label().equals("verified"), "only the collapse route must request folding");
-            return CompletableFuture.completedFuture(switch (request.label()) {
+            var result = switch (request.label()) {
                 case "missing" -> InsertionResult.INSERTION_UNVERIFIED;
                 case "expanded" -> InsertionResult.COLLAPSE_UNVERIFIED;
                 case "collapsed" -> InsertionResult.END_COLLAPSED;
                 case "verified" -> InsertionResult.END_INSERTED;
                 default -> throw new AssertionError("Unexpected test insertion: " + request.label());
-            });
+            };
+            var failure = result == InsertionResult.COLLAPSE_UNVERIFIED
+                ? new Failure("collapse", "collapse_readback_unconfirmed", true, 1) : null;
+            return CompletableFuture.completedFuture(new Report(List.of(result), failure));
         }, null, null, null, null, Runnable::run)) {
             String collapseRoute = "/insert-collapsed/clap";
             checkReply(post(server.port(), collapseRoute, "missing"), 409, "error insertion_unverified result_unknown");
             checkReply(post(server.port(), collapseRoute, "collapsed"), 202, "accepted collapsed position=End");
             checkReply(post(server.port(), "/insert/clap", "ordinary"), 202, "accepted result_unverified position=End");
-            checkReply(post(server.port(), "/insert-verified/clap", "verified"), 202, "accepted inserted position=End");
-            checkReply(post(server.port(), collapseRoute, "expanded"), 409, "error collapse_unverified inserted");
+            var verified = post(server.port(), "/insert-verified/clap", "verified");
+            checkReply(verified, 202, "accepted inserted position=End");
+            checkDiagnostic(verified, "");
+            var expanded = post(server.port(), collapseRoute, "expanded");
+            checkReply(expanded, 409, "error collapse_unverified inserted");
+            checkDiagnostic(expanded, "stage=collapse reason=collapse_readback_unconfirmed request_sent=yes confirmed_insertions=1");
+            var legacyExpanded = post(server.port(), collapseRoute, "expanded", false);
+            checkReply(legacyExpanded, 409, "error collapse_unverified inserted");
+            checkDiagnostic(legacyExpanded, "");
         }
     }
 
@@ -142,24 +157,49 @@ public final class VerifiedInsertionTest {
             "expected " + status + " " + message + ", got " + reply.statusCode() + " " + reply.body());
     }
 
+    private static void reportsUnavailableTarget() throws Exception {
+        var fixture = new Fixture();
+        fixture.siblingEntriesAvailable = false;
+        try (var server = server(steps -> fixture.finishInsertion(steps, true))) {
+            var reply = post(server.port(), "clap\tc\tA");
+            checkReply(reply, 409, "error insertion_target_unavailable confirmed_insertions=0");
+            checkDiagnostic(reply, "stage=target reason=sibling_bank_attach_pending request_sent=no confirmed_insertions=0");
+        }
+        check(fixture.requests.isEmpty(), "an unavailable target must not receive an insertion request");
+    }
+
+    private static void checkDiagnostic(HttpResponse<String> reply, String expected) {
+        String diagnostic = reply.headers().firstValue("X-Bitwig-Device-Launcher-Insertion-Diagnostic").orElse("");
+        check(diagnostic.equals(expected), "expected diagnostic " + expected + ", got " + diagnostic);
+    }
+
+    private static void reportsFailedTargetAfterConfirmedInsertion() throws Exception {
+        var fixture = new Fixture();
+        fixture.targetUnavailableAfterFirstRequest = true;
+        try (var server = server(steps -> fixture.finishInsertion(steps, false))) {
+            var reply = post(server.port(), "clap\t\tA\nclap\t\tB\nclap\t\tC");
+            checkReply(reply, 409, "accepted inserted position=End\nerror insertion_unverified result_unknown confirmed_insertions=1");
+            checkDiagnostic(reply, "stage=insertion reason=controller_operation_failed request_sent=no confirmed_insertions=1");
+        }
+        check(fixture.requests.equals(List.of("A")), "only the confirmed device received an insertion request");
+    }
+
     private static void stopsAtFailure(InsertionResult expected, String flags, String error, int count)
         throws Exception {
         var fixture = new Fixture();
         fixture.failB = expected;
-        try (var server = server(steps -> {
-            var result = fixture.insertion.insertBatch(steps, false);
-            try {
-                fixture.finish(result);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new AssertionError(e);
-            }
-            return result;
-        })) {
+        try (var server = server(steps -> fixture.finishInsertion(steps, false))) {
             var reply = post(server.port(), "clap\t\tA\nclap\t" + flags + "\tB\nclap\t\tC");
             check(reply.statusCode() == 409, "status for " + expected + ": " + reply.body());
             check(reply.body().equals("accepted inserted position=End\nerror " + error
                 + " confirmed_insertions=" + count + "\n"), "result for " + expected + ": " + reply.body());
+            String diagnostic = switch (expected) {
+                case INSERTION_UNVERIFIED -> "stage=insertion reason=insertion_readback_unconfirmed";
+                case COLLAPSE_UNVERIFIED -> "stage=collapse reason=collapse_readback_unconfirmed";
+                case WINDOW_HIDE_UNVERIFIED -> "stage=window reason=window_still_open";
+                default -> throw new AssertionError(expected);
+            };
+            checkDiagnostic(reply, diagnostic + " request_sent=yes confirmed_insertions=" + count);
         }
         check(fixture.requests.equals(List.of("A", "B")), "C must not be requested after " + expected);
         List<String> expectedNames = expected == InsertionResult.INSERTION_UNVERIFIED
@@ -181,7 +221,7 @@ public final class VerifiedInsertionTest {
     }
 
     private static LocalCommandServer server(
-        Function<List<Step>, CompletableFuture<List<InsertionResult>>> insert
+        Function<List<Step>, CompletableFuture<Report>> insert
     ) throws IOException {
         return new LocalCommandServer(0, null, null, insert, null, null, null, Runnable::run);
     }
@@ -191,12 +231,20 @@ public final class VerifiedInsertionTest {
     }
 
     private static HttpResponse<String> post(int port, String path, String body) throws Exception {
-        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+        return post(port, path, body, true);
+    }
+
+    private static HttpResponse<String> post(int port, String path, String body, boolean diagnostics)
+        throws Exception {
+        var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
             .header("X-Bitwig-Device-Launcher", "1")
-            .header("X-Bitwig-Device-Launcher-Position", "End")
-            .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+            .header("X-Bitwig-Device-Launcher-Position", "End");
+        if (diagnostics) {
+            builder.header("X-Bitwig-Device-Launcher-Insertion-Diagnostics", "1");
+        }
         try (var client = HttpClient.newHttpClient()) {
-            return client.send(request, HttpResponse.BodyHandlers.ofString());
+            return client.send(builder.POST(HttpRequest.BodyPublishers.ofString(body)).build(),
+                HttpResponse.BodyHandlers.ofString());
         }
     }
 
@@ -224,6 +272,8 @@ public final class VerifiedInsertionTest {
         boolean pinned;
         boolean subscribed;
         boolean siblingBankExistsAfterDetach;
+        boolean siblingEntriesAvailable = true;
+        boolean targetUnavailableAfterFirstRequest;
         boolean staleCursorPosition;
         boolean windowClosedBeforeB;
         InsertionResult failB;
@@ -251,7 +301,12 @@ public final class VerifiedInsertionTest {
                 case "exists" -> value(BooleanValue.class, () -> true);
                 case "createCursorDevice" -> anchor;
                 case "createDeviceBank" -> bank;
-                case "endOfDeviceChainInsertionPoint" -> point(devices.size());
+                case "endOfDeviceChainInsertionPoint" -> {
+                    if (targetUnavailableAfterFirstRequest && !requests.isEmpty()) {
+                        throw new IllegalStateException("target disappeared");
+                    }
+                    yield point(devices.size());
+                }
                 default -> throw new AssertionError(method);
             });
             var selection = proxy(PinnableCursorDevice.class, (p, method, args) -> switch (method.getName()) {
@@ -259,6 +314,9 @@ public final class VerifiedInsertionTest {
                 default -> throw new AssertionError(method);
             });
             var host = proxy(ControllerHost.class, (p, method, args) -> {
+                if (method.getName().equals("println")) {
+                    return null;
+                }
                 check(method.getName().equals("scheduleTask"), method.getName());
                 tasks.add((Runnable) args[0]);
                 return null;
@@ -272,6 +330,17 @@ public final class VerifiedInsertionTest {
                 tasks.removeFirst().run();
             }
             check(reply.isDone(), "insertion did not finish");
+        }
+
+        CompletableFuture<Report> finishInsertion(List<Step> steps, boolean right) {
+            var reply = insertion.insertBatch(steps, right);
+            try {
+                finish(reply);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+            return reply;
         }
 
         List<String> names() {
@@ -294,7 +363,8 @@ public final class VerifiedInsertionTest {
 
         private Device device(int index, boolean siblingBank) {
             return proxy(Device.class, (p, method, args) -> switch (method.getName()) {
-                case "exists" -> value(BooleanValue.class, () -> (!siblingBank || subscribed) && index < devices.size());
+                case "exists" -> value(BooleanValue.class,
+                    () -> (!siblingBank || (subscribed && siblingEntriesAvailable)) && index < devices.size());
                 case "position" -> value(IntegerValue.class, () -> index);
                 case "name" -> value(StringValue.class, () -> devices.get(index).name);
                 case "deviceType" -> value(EnumValue.class, () -> "CLAP");

@@ -3,6 +3,57 @@ import AppKit
 struct CommandReply {
     var message: String
     var accepted: Bool
+    var insertionDiagnostic: InsertionDiagnostic? = nil
+
+    var activityMessage: String {
+        insertionDiagnostic.map { "\(message) · \($0.description)" } ?? message
+    }
+}
+
+struct InsertionDiagnostic {
+    let details: String
+    let target: String
+
+    var description: String { "\(details) target=\(target)" }
+
+    init(details: String, target: String) {
+        self.details = details
+        self.target = target
+    }
+
+    init(stage: String, reason: String, requested: String, confirmed: String, target: String) {
+        self.init(details: "stage=\(stage) reason=\(reason) request_sent=\(requested) confirmed_insertions=\(confirmed)",
+                  target: target)
+    }
+
+    static func validation(reason: String, target: String) -> Self {
+        Self(stage: "validation", reason: reason, requested: "no", confirmed: "0", target: target)
+    }
+
+    static func unknown(stage: String, reason: String, target: String) -> Self {
+        Self(stage: stage, reason: reason, requested: "unknown", confirmed: "unknown", target: target)
+    }
+
+    static func communication(_ error: Error, target: String) -> Self {
+        let reason = (error as? URLError)?.code == .timedOut ? "communication_timeout" : "communication_failed"
+        return unknown(stage: "communication", reason: reason, target: target)
+    }
+}
+
+struct InsertionDiagnosticError: LocalizedError {
+    let message: String
+    let diagnostic: InsertionDiagnostic
+
+    var errorDescription: String? { message }
+    var activityMessage: String { "\(message) · \(diagnostic.description)" }
+
+    static func validation(_ message: String, reason: String, target: String) -> Self {
+        Self(message: message, diagnostic: .validation(reason: reason, target: target))
+    }
+
+    static func activityMessage(for error: Error) -> String {
+        (error as? Self)?.activityMessage ?? error.localizedDescription
+    }
 }
 
 private enum ControllerClient {
@@ -38,6 +89,13 @@ private enum ControllerClient {
 }
 
 enum InsertionClient {
+    private static func headers(position: InsertPosition) -> [String: String] {
+        [
+            "X-Bitwig-Device-Launcher-Position": position.rawValue,
+            "X-Bitwig-Device-Launcher-Insertion-Diagnostics": "1"
+        ]
+    }
+
     enum Mode: String {
         case standard = "insert"
         case verified = "insert-verified"
@@ -56,17 +114,29 @@ enum InsertionClient {
         card: DeviceCard, position: InsertPosition, store: LibraryStore, mode: Mode = .standard,
         baseURL: URL = ControllerClient.baseURL
     ) async -> CommandReply {
+        let target = "\(card.format.rawValue) \(card.insertionID.debugDescription)"
+        let payload: String
         do {
-            let payload = try payload(for: card, store: store)
+            payload = try Self.payload(for: card, store: store)
+        } catch {
+            return CommandReply(message: error.localizedDescription, accepted: false,
+                                insertionDiagnostic: .validation(reason: "payload_unavailable", target: target))
+        }
+        do {
             let route = baseURL.appendingPathComponent(mode.rawValue, isDirectory: true)
             let response = try await ControllerClient.post(
                 to: route.appendingPathComponent(card.format.rawValue),
                 body: payload,
-                headers: ["X-Bitwig-Device-Launcher-Position": position.rawValue]
+                headers: headers(position: position)
             )
-            return response.reply { $0.hasPrefix(mode.acceptedPrefix) }
+            var reply = response.reply { $0.hasPrefix(mode.acceptedPrefix) }
+            if !reply.accepted {
+                reply.insertionDiagnostic = failureDiagnostic(response, line: reply.message, target: target)
+            }
+            return reply
         } catch {
-            return CommandReply(message: error.localizedDescription, accepted: false)
+            return CommandReply(message: error.localizedDescription, accepted: false,
+                                insertionDiagnostic: .communication(error, target: target))
         }
     }
 
@@ -97,6 +167,7 @@ enum InsertionClient {
         _ items: [BatchItem], position: InsertPosition,
         baseURL: URL = ControllerClient.baseURL
     ) async throws -> [CommandReply] {
+        let batchTarget = "batch (\(items.count) items)"
         let rows = items.map { item in
             let flags = (item.collapse ? "c" : "") + (item.hideWindow ? "h" : "")
             return "\(item.card.format.rawValue)\t\(flags)\t\(item.payload)"
@@ -106,11 +177,14 @@ enum InsertionClient {
             response = try await ControllerClient.post(
                 to: baseURL.appendingPathComponent("insert-batch"),
                 body: rows.joined(separator: "\n"),
-                headers: ["X-Bitwig-Device-Launcher-Position": position.rawValue],
+                headers: headers(position: position),
                 timeout: Double(items.count) * 4.5 + 6
             )
         } catch {
-            throw LauncherError("Insertion batch · \(error.localizedDescription) · confirmed_insertions=unknown")
+            throw InsertionDiagnosticError(
+                message: "Insertion batch · \(error.localizedDescription) · confirmed_insertions=unknown",
+                diagnostic: .communication(error, target: batchTarget)
+            )
         }
         let lines = response.message.components(separatedBy: "\n")
         let status = response.http?.statusCode
@@ -118,26 +192,77 @@ enum InsertionClient {
             let row = response.message.split(separator: " ").first { $0.hasPrefix("item=") }
                 .flatMap { Int($0.dropFirst("item=".count)) }
             let target = row.flatMap { (1...items.count).contains($0) ? items[$0 - 1].target : nil }
-            throw LauncherError("\(target ?? "Insertion batch") · \(response.message)")
+            throw InsertionDiagnosticError(
+                message: "\(target ?? "Insertion batch") · \(response.message)",
+                diagnostic: failureDiagnostic(response, line: response.message, target: target ?? batchTarget)
+            )
         }
 
         guard lines.count <= items.count, [202, 409, 503].contains(status ?? 0) else {
-            throw LauncherError("Insertion batch · \(response.message) · confirmed_insertions=unknown")
+            throw InsertionDiagnosticError(
+                message: "Insertion batch · \(response.message) · confirmed_insertions=unknown",
+                diagnostic: failureDiagnostic(response, line: response.message, target: batchTarget)
+            )
         }
-        let replies = zip(items, lines).map { item, line in
+        let replies = zip(items, lines).enumerated().map { index, pair in
+            let (item, line) = pair
             let prefix = item.collapse ? Mode.collapsed.acceptedPrefix : "accepted inserted position="
             if line.hasPrefix(prefix) {
                 return CommandReply(message: line, accepted: true)
             }
             let count = line.contains(" confirmed_insertions=") ? "" : " · confirmed_insertions=unknown"
-            return CommandReply(message: "\(item.target) · \(line)\(count)", accepted: false)
+            let target = line.hasPrefix("error controller_") ? batchTarget : item.target
+            return CommandReply(message: "\(item.target) · \(line)\(count)", accepted: false,
+                                insertionDiagnostic: failureDiagnostic(response, line: line, target: target,
+                                                                       priorConfirmed: index))
         }
         let complete = status == 202 && replies.count == items.count && replies.allSatisfy(\.accepted)
         let stopped = status != 202 && replies.last?.accepted == false && replies.dropLast().allSatisfy(\.accepted)
         guard complete || stopped else {
-            throw LauncherError("Insertion batch · Unexpected response · confirmed_insertions=unknown")
+            throw InsertionDiagnosticError(
+                message: "Insertion batch · Unexpected response · confirmed_insertions=unknown",
+                diagnostic: .unknown(stage: "communication", reason: "unexpected_response", target: batchTarget)
+            )
         }
         return replies
+    }
+
+    private static func failureDiagnostic(
+        _ response: ControllerClient.Response, line: String, target: String, priorConfirmed: Int = 0
+    ) -> InsertionDiagnostic {
+        if let details = response.http?.value(forHTTPHeaderField: "X-Bitwig-Device-Launcher-Insertion-Diagnostic") {
+            return InsertionDiagnostic(details: details, target: target)
+        }
+
+        // Older extensions supply the error code and, for a batch, may supply the confirmed count.
+        let fields = line.split(separator: " ")
+        let reason = fields.first == "error" && fields.count > 1 ? String(fields[1]) : "unexpected_response"
+        let confirmed = fields.first { $0.hasPrefix("confirmed_insertions=") }
+            .flatMap { Int($0.dropFirst("confirmed_insertions=".count)) }.map(String.init)
+        let (stage, requested, defaultCount): (String, String, String)
+        if response.http?.statusCode == 400 {
+            return .validation(reason: reason, target: target)
+        }
+        switch reason {
+        case "no_selected_track", "cursor_pinned", "insertion_target_unavailable", "insertion_chain_too_large":
+            (stage, requested, defaultCount) = ("target", "no", String(priorConfirmed))
+        case "controller_busy":
+            (stage, requested, defaultCount) = ("dispatch", "no", "0")
+        case "insertion_unverified":
+            (stage, requested, defaultCount) = ("insertion", "unknown", String(priorConfirmed))
+        case "insertion_request_failed", "verified_insertion_failed":
+            (stage, requested, defaultCount) = ("insertion", "unknown", "unknown")
+        case "controller_dispatch_failed":
+            (stage, requested, defaultCount) = ("dispatch", "unknown", "unknown")
+        case "collapse_unverified":
+            (stage, requested, defaultCount) = ("collapse", "yes", String(priorConfirmed + 1))
+        case "window_hide_unverified":
+            (stage, requested, defaultCount) = ("window", "yes", String(priorConfirmed + 1))
+        default:
+            (stage, requested, defaultCount) = ("communication", "unknown", "unknown")
+        }
+        return InsertionDiagnostic(stage: stage, reason: reason, requested: requested,
+                                   confirmed: confirmed ?? defaultCount, target: target)
     }
 
     private static func payload(for card: DeviceCard, store: LibraryStore) throws -> String {
@@ -163,8 +288,9 @@ struct InsertCommand {
     private let position: InsertPosition?
     private let allModifiers: Set<Modifier>
 
-    private static func invalidArgument(_ name: String, _ reason: String) -> LauncherError {
-        LauncherError("Insertion argument \(name.debugDescription) · \(reason) · confirmed_insertions=0")
+    private static func invalidArgument(_ name: String, _ reason: String) -> InsertionDiagnosticError {
+        .validation("Insertion argument \(name.debugDescription) · \(reason) · confirmed_insertions=0",
+                    reason: "invalid_argument", target: "argument \(name.debugDescription)")
     }
 
     private init(options: [Option]) throws {
@@ -334,7 +460,10 @@ struct InsertCommand {
             $0.modifiers.contains(.hideWindow)
         }) {
             guard devices.count <= 129 else {
-                throw LauncherError("Insertion batch · The insertion chain is too large · confirmed_insertions=0")
+                throw InsertionDiagnosticError.validation(
+                    "Insertion batch · The insertion chain is too large · confirmed_insertions=0",
+                    reason: "batch_too_large", target: diagnosticTarget
+                )
             }
             let items = try devices.enumerated().map { index, device in
                 let target = "Item \(index + 1) (\(device.format.rawValue) \(device.id.debugDescription))"
@@ -346,7 +475,10 @@ struct InsertCommand {
                         hideWindow: modifiers.contains(.hideWindow), store: store
                     )
                 } catch {
-                    throw LauncherError("\(target) · \(error.localizedDescription) · confirmed_insertions=0")
+                    throw InsertionDiagnosticError.validation(
+                        "\(target) · \(error.localizedDescription) · confirmed_insertions=0",
+                        reason: "device_validation_failed", target: target
+                    )
                 }
             }
             let replies = try await InsertionClient.insertBatch(items, position: position, baseURL: baseURL)
@@ -357,7 +489,13 @@ struct InsertCommand {
         }
 
         let device = devices[0]
-        let card = try library.registeredCard(format: device.format, id: device.id)
+        let card: DeviceCard
+        do {
+            card = try library.registeredCard(format: device.format, id: device.id)
+        } catch {
+            throw InsertionDiagnosticError.validation(error.localizedDescription,
+                                                      reason: "device_validation_failed", target: diagnosticTarget)
+        }
         let collapse = allModifiers.contains(.collapse) || device.modifiers.contains(.collapse)
         let mode: InsertionClient.Mode = if collapse {
             .collapsed
@@ -370,6 +508,11 @@ struct InsertCommand {
                                                  mode: mode, baseURL: baseURL)
         report(card, reply)
         return reply.accepted
+    }
+
+    var diagnosticTarget: String {
+        guard devices.count == 1, let device = devices.first else { return "batch (\(devices.count) items)" }
+        return "\(device.format.rawValue) \(device.id.debugDescription)"
     }
 }
 
@@ -521,15 +664,25 @@ enum LauncherCommand {
             guard arguments.first == "insert" else { throw usage }
             let command = try InsertCommand(arguments: arguments.dropFirst())
             guard let store = configuredStore() else {
-                throw LauncherError("Open Device Launcher and choose the Bitwig My Library folder first.")
+                throw InsertionDiagnosticError.validation(
+                    "Open Device Launcher and choose the Bitwig My Library folder first.",
+                    reason: "library_not_configured", target: command.diagnosticTarget
+                )
             }
-            let accepted = try await command.run(library: store.load(), store: store, baseURL: baseURL) { card, reply in
+            let library: LauncherLibrary
+            do {
+                library = try store.load()
+            } catch {
+                throw InsertionDiagnosticError.validation(error.localizedDescription,
+                                                          reason: "library_unavailable", target: command.diagnosticTarget)
+            }
+            let accepted = try await command.run(library: library, store: store, baseURL: baseURL) { card, reply in
                 _ = report(reply, for: card.title, activity: activity)
             }
             return accepted ? 0 : 1
         } catch {
             if let command = arguments.first, ["insert", "device"].contains(command) {
-                publish(message: error.localizedDescription, accepted: false, activity: activity)
+                publish(message: InsertionDiagnosticError.activityMessage(for: error), accepted: false, activity: activity)
             }
             FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
             return 1
@@ -580,7 +733,7 @@ enum LauncherCommand {
     }
 
     private static func report(_ reply: CommandReply, for name: String, activity: ActivityLog = ActivityLog()) -> Int32 {
-        publish(message: "\(name) · \(reply.message)", accepted: reply.accepted, activity: activity)
+        publish(message: "\(name) · \(reply.activityMessage)", accepted: reply.accepted, activity: activity)
         print(reply.message)
         return reply.accepted ? 0 : 1
     }

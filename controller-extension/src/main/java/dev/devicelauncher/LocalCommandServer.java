@@ -24,6 +24,8 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
 import dev.devicelauncher.InsertionTestExtension.InsertionResult;
+import dev.devicelauncher.VerifiedInsertion.Failure;
+import dev.devicelauncher.VerifiedInsertion.Report;
 import dev.devicelauncher.VerifiedInsertion.Step;
 
 final class LocalCommandServer implements AutoCloseable {
@@ -40,12 +42,18 @@ final class LocalCommandServer implements AutoCloseable {
     private static final String ENABLED_HEADER = "X-Bitwig-Device-Launcher-Enabled";
     private static final String WINDOW_HEADER = "X-Bitwig-Device-Launcher-Window";
     private static final String CHAIN_WAIT_HEADER = "X-Bitwig-Device-Launcher-Chain-Wait-Ms";
+    private static final String INSERTION_DIAGNOSTICS_REQUEST = "X-Bitwig-Device-Launcher-Insertion-Diagnostics";
+    private static final String INSERTION_DIAGNOSTIC_HEADER = "X-Bitwig-Device-Launcher-Insertion-Diagnostic";
     private static final int MAX_BODY_BYTES = 1024;
     private static final int MAX_BATCH_BYTES = VerifiedInsertion.BANK_SIZE * (MAX_BODY_BYTES + 18);
 
-    private record Reply(int status, String message, long waitingMillis) {
+    private record Reply(int status, String message, long waitingMillis, Failure insertionFailure) {
         Reply(int status, String message) {
             this(status, message, 0);
+        }
+
+        Reply(int status, String message, long waitingMillis) {
+            this(status, message, waitingMillis, null);
         }
     }
 
@@ -69,8 +77,8 @@ final class LocalCommandServer implements AutoCloseable {
     private final HttpServer server;
     private final ArrayBlockingQueue<FutureTask<CompletableFuture<Reply>>> pending = new ArrayBlockingQueue<>(1);
     private final Function<DeviceInsertion, InsertionResult> insert;
-    private final BiFunction<DeviceInsertion, Boolean, CompletableFuture<InsertionResult>> insertVerified;
-    private final Function<List<Step>, CompletableFuture<List<InsertionResult>>> insertBatch;
+    private final BiFunction<DeviceInsertion, Boolean, CompletableFuture<Report>> insertVerified;
+    private final Function<List<Step>, CompletableFuture<Report>> insertBatch;
     private final Function<DeviceSet, CompletableFuture<MasterDeviceControl.Result>> set;
     private final Function<String, CompletableFuture<MasterDeviceControl.Result>> toggle;
     private final ChainControl chain;
@@ -79,8 +87,8 @@ final class LocalCommandServer implements AutoCloseable {
 
     LocalCommandServer(
         int port, Function<DeviceInsertion, InsertionResult> insert,
-        BiFunction<DeviceInsertion, Boolean, CompletableFuture<InsertionResult>> insertVerified,
-        Function<List<Step>, CompletableFuture<List<InsertionResult>>> insertBatch,
+        BiFunction<DeviceInsertion, Boolean, CompletableFuture<Report>> insertVerified,
+        Function<List<Step>, CompletableFuture<Report>> insertBatch,
         Function<DeviceSet, CompletableFuture<MasterDeviceControl.Result>> set,
         Function<String, CompletableFuture<MasterDeviceControl.Result>> toggle,
         ChainControl chain, Consumer<Runnable> scheduleOnController
@@ -148,7 +156,7 @@ final class LocalCommandServer implements AutoCloseable {
         if (collapse || path.startsWith(INSERT_VERIFIED_PATH)) {
             return new Route(exchange -> {
                 DeviceInsertion command = readInsertion(exchange, collapse ? INSERT_COLLAPSED_PATH : INSERT_VERIFIED_PATH);
-                return () -> insertVerified.apply(command, collapse).thenApply(LocalCommandServer::insertionReply);
+                return () -> insertVerified.apply(command, collapse).thenApply(LocalCommandServer::verifiedReply);
             }, 1_000, 3_500, "error verified_insertion_failed result_unknown");
         }
         return switch (path) {
@@ -217,6 +225,14 @@ final class LocalCommandServer implements AutoCloseable {
             if (reply.waitingMillis() > 0) {
                 exchange.getResponseHeaders().set(CHAIN_WAIT_HEADER, Long.toString(reply.waitingMillis()));
             }
+            if (reply.insertionFailure() != null
+                && "1".equals(exchange.getRequestHeaders().getFirst(INSERTION_DIAGNOSTICS_REQUEST))) {
+                Failure failure = reply.insertionFailure();
+                exchange.getResponseHeaders().set(INSERTION_DIAGNOSTIC_HEADER,
+                    "stage=" + failure.stage() + " reason=" + failure.reason()
+                        + " request_sent=" + (failure.requested() ? "yes" : "no")
+                        + " confirmed_insertions=" + failure.confirmed());
+            }
             respond(exchange, reply.status(), reply.message());
         } catch (TimeoutException e) {
             request.cancel(false);
@@ -251,7 +267,13 @@ final class LocalCommandServer implements AutoCloseable {
         };
     }
 
-    private static Reply batchReply(List<InsertionResult> results) {
+    private static Reply verifiedReply(Report report) {
+        Reply reply = insertionReply(report.results().getFirst());
+        return new Reply(reply.status(), reply.message(), 0, report.failure());
+    }
+
+    private static Reply batchReply(Report report) {
+        List<InsertionResult> results = report.results();
         var messages = new ArrayList<String>(results.size());
         int confirmed = 0;
         for (InsertionResult result : results) {
@@ -261,7 +283,7 @@ final class LocalCommandServer implements AutoCloseable {
                     confirmed++;
                 }
                 messages.add(reply.message() + " confirmed_insertions=" + confirmed);
-                return new Reply(reply.status(), String.join("\n", messages));
+                return new Reply(reply.status(), String.join("\n", messages), 0, report.failure());
             }
             confirmed++;
             messages.add(reply.message());
