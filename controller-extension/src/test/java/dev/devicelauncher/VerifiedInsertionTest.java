@@ -1,0 +1,280 @@
+package dev.devicelauncher;
+
+import java.io.IOException;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Proxy;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Supplier;
+
+import com.bitwig.extension.controller.api.BooleanValue;
+import com.bitwig.extension.controller.api.ControllerHost;
+import com.bitwig.extension.controller.api.CursorTrack;
+import com.bitwig.extension.controller.api.Device;
+import com.bitwig.extension.controller.api.DeviceBank;
+import com.bitwig.extension.controller.api.EnumValue;
+import com.bitwig.extension.controller.api.InsertionPoint;
+import com.bitwig.extension.controller.api.IntegerValue;
+import com.bitwig.extension.controller.api.PinnableCursorDevice;
+import com.bitwig.extension.controller.api.SettableBooleanValue;
+import com.bitwig.extension.controller.api.StringValue;
+
+import dev.devicelauncher.InsertionTestExtension.InsertionResult;
+import dev.devicelauncher.VerifiedInsertion.Step;
+
+public final class VerifiedInsertionTest {
+    public static void main(String[] args) throws Exception {
+        orderedRight(false);
+        orderedRight(true);
+        orderedEnd();
+        collapsedSingle();
+        stopsAtFailure(InsertionResult.INSERTION_UNVERIFIED, "", "insertion_unverified result_unknown", 1);
+        stopsAtFailure(InsertionResult.COLLAPSE_UNVERIFIED, "c", "collapse_unverified inserted", 2);
+        stopsAtFailure(InsertionResult.WINDOW_HIDE_UNVERIFIED, "h", "window_hide_unverified inserted", 2);
+        rejectsBatchBeforeDispatch();
+    }
+
+    private static void orderedRight(boolean hideWindow) throws InterruptedException {
+        var fixture = new Fixture();
+        var reply = fixture.insertion.insertBatch(List.of(step("A", false, hideWindow),
+            step("B", false, false)), true);
+        fixture.finish(reply);
+        check(fixture.names().equals(List.of("X", "A", "B", "Y")), "order to the right");
+        check(fixture.devices.get(1).open != hideWindow && fixture.devices.get(2).open, "only A's window");
+        check(!hideWindow || fixture.windowClosedBeforeB, "A's window was still open when B was inserted");
+        check(reply.join().equals(List.of(InsertionResult.RIGHT_INSERTED, InsertionResult.RIGHT_INSERTED)),
+            "right results");
+    }
+
+    private static void orderedEnd() throws InterruptedException {
+        var fixture = new Fixture();
+        var reply = fixture.insertion.insertBatch(List.of(step("A", false, false), step("B", false, false)), false);
+        fixture.finish(reply);
+        check(fixture.names().equals(List.of("X", "Y", "A", "B")), "append in order");
+    }
+
+    private static void collapsedSingle() throws InterruptedException {
+        var fixture = new Fixture();
+        var reply = fixture.insertion.insert(step("A", true, false).request(), false, true);
+        check(!reply.isDone(), "a collapse request waits for verification");
+        fixture.finish(reply);
+        check(reply.join() == InsertionResult.END_COLLAPSED && !fixture.devices.getLast().expanded,
+            "single collapse confirmed");
+    }
+
+    private static void stopsAtFailure(InsertionResult expected, String flags, String error, int count)
+        throws Exception {
+        var fixture = new Fixture();
+        fixture.failB = expected;
+        try (var server = server(steps -> {
+            var result = fixture.insertion.insertBatch(steps, false);
+            try {
+                fixture.finish(result);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+            return result;
+        })) {
+            var reply = post(server.port(), "clap\t\tA\nclap\t" + flags + "\tB\nclap\t\tC");
+            check(reply.statusCode() == 409, "status for " + expected + ": " + reply.body());
+            check(reply.body().equals("accepted inserted position=End\nerror " + error
+                + " confirmed_insertions=" + count + "\n"), "result for " + expected + ": " + reply.body());
+        }
+        check(fixture.requests.equals(List.of("A", "B")), "C must not be requested after " + expected);
+        List<String> expectedNames = expected == InsertionResult.INSERTION_UNVERIFIED
+            ? List.of("B", "X", "Y", "A") : List.of("X", "Y", "A", "B");
+        check(fixture.names().equals(expectedNames), "confirmed devices remain after " + expected);
+    }
+
+    private static void rejectsBatchBeforeDispatch() throws Exception {
+        try (var server = server(steps -> { throw new AssertionError("Invalid batch was dispatched"); })) {
+            var invalid = post(server.port(), "clap\t\tA\nbitwig-native\t\tINVALID");
+            check(invalid.statusCode() == 400
+                && invalid.body().equals("error invalid_device_id item=2 confirmed_insertions=0\n"),
+                "invalid final ID: " + invalid.body());
+            var missing = post(server.port(), "clap\t\tA\nbitwig-preset\t\t/missing-bitwig-preset.bwpreset");
+            check(missing.statusCode() == 400
+                && missing.body().equals("error preset_unavailable item=2 confirmed_insertions=0\n"),
+                "missing final preset: " + missing.body());
+        }
+    }
+
+    private static LocalCommandServer server(
+        Function<List<Step>, CompletableFuture<List<InsertionResult>>> insert
+    ) throws IOException {
+        return new LocalCommandServer(0, null, null, insert, null, null, null, Runnable::run);
+    }
+
+    private static HttpResponse<String> post(int port, String body) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/insert-batch"))
+            .header("X-Bitwig-Device-Launcher", "1")
+            .header("X-Bitwig-Device-Launcher-Position", "End")
+            .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+        try (var client = HttpClient.newHttpClient()) {
+            return client.send(request, HttpResponse.BodyHandlers.ofString());
+        }
+    }
+
+    private static Step step(String name, boolean collapse, boolean hideWindow) {
+        return new Step(new DeviceInsertion(name, null, target -> target.insertCLAPDevice(name)),
+            collapse, hideWindow);
+    }
+
+    private static final class Slot {
+        final String name;
+        boolean open = true;
+        boolean expanded = true;
+
+        Slot(String name) {
+            this.name = name;
+        }
+    }
+
+    private static final class Fixture {
+        final ArrayList<Slot> devices = new ArrayList<>(List.of(new Slot("X"), new Slot("Y")));
+        final List<String> requests = new ArrayList<>();
+        final ArrayDeque<Runnable> tasks = new ArrayDeque<>();
+        int selected;
+        int pinnedPosition;
+        boolean pinned;
+        boolean subscribed;
+        boolean windowClosedBeforeB;
+        InsertionResult failB;
+        final VerifiedInsertion insertion;
+
+        Fixture() {
+            var bank = bank(false);
+            var siblings = bank(true);
+            var anchor = proxy(PinnableCursorDevice.class, (p, method, args) -> switch (method.getName()) {
+                case "isPinned" -> writable(() -> pinned, value -> pinned = value);
+                case "selectDevice" -> { pinnedPosition = selected; yield null; }
+                case "exists" -> value(BooleanValue.class, () -> true);
+                case "position" -> value(IntegerValue.class, () -> pinnedPosition);
+                case "createSiblingsDeviceBank" -> siblings;
+                case "afterDeviceInsertionPoint" -> point(pinnedPosition + 1);
+                default -> throw new AssertionError(method);
+            });
+            var track = proxy(CursorTrack.class, (p, method, args) -> switch (method.getName()) {
+                case "channelId" -> value(StringValue.class, () -> "track");
+                case "exists" -> value(BooleanValue.class, () -> true);
+                case "createCursorDevice" -> anchor;
+                case "createDeviceBank" -> bank;
+                case "endOfDeviceChainInsertionPoint" -> point(devices.size());
+                default -> throw new AssertionError(method);
+            });
+            var selection = proxy(PinnableCursorDevice.class, (p, method, args) -> switch (method.getName()) {
+                case "position" -> value(IntegerValue.class, () -> selected);
+                default -> throw new AssertionError(method);
+            });
+            var host = proxy(ControllerHost.class, (p, method, args) -> {
+                check(method.getName().equals("scheduleTask"), method.getName());
+                tasks.add((Runnable) args[0]);
+                return null;
+            });
+            insertion = new VerifiedInsertion(host, track, selection);
+        }
+
+        void finish(CompletableFuture<?> reply) throws InterruptedException {
+            for (int poll = 0; !reply.isDone() && poll < 300; poll++) {
+                Thread.sleep(25);
+                tasks.removeFirst().run();
+            }
+            check(reply.isDone(), "insertion did not finish");
+        }
+
+        List<String> names() {
+            return devices.stream().map(slot -> slot.name).toList();
+        }
+
+        private DeviceBank bank(boolean siblingBank) {
+            return proxy(DeviceBank.class, (p, method, args) -> switch (method.getName()) {
+                case "setSkipDisabledItems" -> null;
+                case "getSizeOfBank" -> VerifiedInsertion.BANK_SIZE;
+                case "itemCount" -> value(IntegerValue.class, devices::size);
+                case "getItemAt" -> device((int) args[0]);
+                case "exists" -> value(BooleanValue.class, () -> !siblingBank || subscribed);
+                case "isSubscribed" -> subscribed;
+                case "subscribe" -> { subscribed = true; yield null; }
+                case "unsubscribe" -> { subscribed = false; yield null; }
+                default -> throw new AssertionError(method);
+            });
+        }
+
+        private Device device(int index) {
+            return proxy(Device.class, (p, method, args) -> switch (method.getName()) {
+                case "exists" -> value(BooleanValue.class, () -> index < devices.size());
+                case "position" -> value(IntegerValue.class, () -> index);
+                case "name" -> value(StringValue.class, () -> devices.get(index).name);
+                case "deviceType" -> value(EnumValue.class, () -> "CLAP");
+                case "isPlugin" -> value(BooleanValue.class, () -> true);
+                case "isExpanded" -> writable(() -> devices.get(index).expanded, expanded -> {
+                    if (!blocked(index, InsertionResult.COLLAPSE_UNVERIFIED)) {
+                        devices.get(index).expanded = expanded;
+                    }
+                });
+                case "isWindowOpen" -> writable(() -> devices.get(index).open, open -> {
+                    if (!blocked(index, InsertionResult.WINDOW_HIDE_UNVERIFIED)) {
+                        devices.get(index).open = open;
+                    }
+                });
+                case "afterDeviceInsertionPoint" -> point(index + 1);
+                default -> throw new AssertionError(method);
+            });
+        }
+
+        private boolean blocked(int index, InsertionResult failure) {
+            return devices.get(index).name.equals("B") && failB == failure;
+        }
+
+        private InsertionPoint point(int index) {
+            return proxy(InsertionPoint.class, (p, method, args) -> {
+                check(method.getName().equals("insertCLAPDevice"), method.getName());
+                String name = (String) args[0];
+                requests.add(name);
+                if (name.equals("B")) {
+                    windowClosedBeforeB = devices.stream().anyMatch(slot -> slot.name.equals("A") && !slot.open);
+                }
+                int actualIndex = name.equals("B") && failB == InsertionResult.INSERTION_UNVERIFIED ? 0 : index;
+                devices.add(actualIndex, new Slot(name));
+                selected = devices.size() - 1;
+                return null;
+            });
+        }
+    }
+
+    private static <T> T value(Class<T> type, Supplier<?> getter) {
+        return proxy(type, (p, method, args) -> switch (method.getName()) {
+            case "markInterested" -> null;
+            case "get" -> getter.get();
+            default -> throw new AssertionError(method);
+        });
+    }
+
+    private static SettableBooleanValue writable(Supplier<Boolean> getter, Consumer<Boolean> setter) {
+        return proxy(SettableBooleanValue.class, (p, method, args) -> switch (method.getName()) {
+            case "markInterested" -> null;
+            case "get" -> getter.get();
+            case "set" -> { setter.accept((boolean) args[0]); yield null; }
+            default -> throw new AssertionError(method);
+        });
+    }
+
+    private static <T> T proxy(Class<T> type, InvocationHandler handler) {
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, handler));
+    }
+
+    private static void check(boolean condition, String description) {
+        if (!condition) {
+            throw new AssertionError(description);
+        }
+    }
+}

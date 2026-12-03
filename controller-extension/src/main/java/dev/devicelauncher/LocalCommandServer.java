@@ -5,6 +5,8 @@ import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -40,7 +42,6 @@ final class LocalCommandServer implements AutoCloseable {
     private static final String CHAIN_WAIT_HEADER = "X-Bitwig-Device-Launcher-Chain-Wait-Ms";
     private static final int MAX_BODY_BYTES = 1024;
     private static final int MAX_BATCH_BYTES = VerifiedInsertion.BANK_SIZE * (MAX_BODY_BYTES + 18);
-    private static final int BATCH_TIMEOUT_MILLIS = VerifiedInsertion.BANK_SIZE * 3_000 + 3_000;
 
     private record Reply(int status, String message, long waitingMillis) {
         Reply(int status, String message) {
@@ -127,7 +128,9 @@ final class LocalCommandServer implements AutoCloseable {
             try {
                 action = route.reader().read(exchange);
             } catch (IllegalArgumentException e) {
-                respond(exchange, 400, "error " + e.getMessage());
+                String count = INSERT_BATCH_PATH.equals(exchange.getRequestURI().getRawPath())
+                    ? " confirmed_insertions=0" : "";
+                respond(exchange, 400, "error " + e.getMessage() + count);
                 return;
             }
             dispatch(exchange, route, action);
@@ -152,7 +155,8 @@ final class LocalCommandServer implements AutoCloseable {
             case INSERT_BATCH_PATH -> new Route(exchange -> {
                 List<Step> steps = readInsertionBatch(exchange);
                 return () -> insertBatch.apply(steps).thenApply(LocalCommandServer::batchReply);
-            }, 1_000, BATCH_TIMEOUT_MILLIS, "error verified_insertion_failed result_unknown");
+            }, 1_000, VerifiedInsertion.BANK_SIZE * VerifiedInsertion.MAX_STEP_MILLIS + 3_000,
+                "error verified_insertion_failed result_unknown");
             case CHAIN_PATH -> chainRoute(ChainControl.Command.ADVANCE);
             case CHAIN_PATH + "/cancel" -> chainRoute(ChainControl.Command.CANCEL);
             case CHAIN_PATH + "/status" -> chainRoute(ChainControl.Command.STATUS);
@@ -189,7 +193,9 @@ final class LocalCommandServer implements AutoCloseable {
         throws IOException {
         var request = new FutureTask<>(action);
         if (!pending.offer(request)) {
-            respond(exchange, 503, "error controller_busy");
+            String count = INSERT_BATCH_PATH.equals(exchange.getRequestURI().getRawPath())
+                ? " confirmed_insertions=0" : "";
+            respond(exchange, 503, "error controller_busy" + count);
             return;
         }
 
@@ -247,15 +253,24 @@ final class LocalCommandServer implements AutoCloseable {
 
     private static Reply batchReply(List<InsertionResult> results) {
         var messages = new ArrayList<String>(results.size());
-        int status = 202;
+        int confirmed = 0;
         for (InsertionResult result : results) {
             Reply reply = insertionReply(result);
-            if (status == 202) {
-                status = reply.status();
+            if (reply.status() != 202) {
+                String message = reply.message();
+                if (result == InsertionResult.COLLAPSE_UNVERIFIED) {
+                    message = "error collapse_unverified inserted";
+                    confirmed++;
+                } else if (result == InsertionResult.WINDOW_HIDE_UNVERIFIED) {
+                    confirmed++;
+                }
+                messages.add(message + " confirmed_insertions=" + confirmed);
+                return new Reply(reply.status(), String.join("\n", messages));
             }
+            confirmed++;
             messages.add(reply.message());
         }
-        return new Reply(status, String.join("\n", messages));
+        return new Reply(202, String.join("\n", messages));
     }
 
     private static Reply deviceReply(MasterDeviceControl.Result result) {
@@ -286,17 +301,24 @@ final class LocalCommandServer implements AutoCloseable {
             throw new IllegalArgumentException("insertion_chain_too_large");
         }
         var steps = new ArrayList<Step>(rows.length);
-        for (String row : rows) {
-            String[] fields = row.split("\t", -1);
-            if (fields.length != 3 || fields[2].getBytes(StandardCharsets.UTF_8).length > MAX_BODY_BYTES) {
-                throw new IllegalArgumentException(invalid);
+        for (int index = 0; index < rows.length; index++) {
+            try {
+                String[] fields = rows[index].split("\t", -1);
+                if (fields.length != 3 || fields[2].getBytes(StandardCharsets.UTF_8).length > MAX_BODY_BYTES) {
+                    throw new IllegalArgumentException(invalid);
+                }
+                String flags = fields[1];
+                if (!flags.isEmpty() && !flags.equals("c") && !flags.equals("h") && !flags.equals("ch")) {
+                    throw new IllegalArgumentException(invalid);
+                }
+                var request = DeviceInsertion.parse(fields[0], fields[2], position);
+                if (fields[0].equals("bitwig-preset") && !Files.isRegularFile(Path.of(fields[2]))) {
+                    throw new IllegalArgumentException("preset_unavailable");
+                }
+                steps.add(new Step(request, flags.contains("c"), flags.contains("h")));
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException(e.getMessage() + " item=" + (index + 1), e);
             }
-            String flags = fields[1];
-            if (!flags.isEmpty() && !flags.equals("c") && !flags.equals("h") && !flags.equals("ch")) {
-                throw new IllegalArgumentException(invalid);
-            }
-            var request = DeviceInsertion.parse(fields[0], fields[2], position);
-            steps.add(new Step(request, flags.contains("c"), flags.contains("h")));
         }
         return List.copyOf(steps);
     }

@@ -92,10 +92,11 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
             if launcher?.isVisible == true { dismissLauncher() }
             else { showLauncher() }
         case "insert":
-            guard let command = InsertCommand(url: url) else {
-                log("Invalid insert URL. Specify format and device-id or device-ids. "
-                    + "Place collapse or hide-window after device-id or device-ids to apply it to those devices.",
-                    failed: true)
+            let command: InsertCommand
+            do {
+                command = try InsertCommand(url: url)
+            } catch {
+                log(error.localizedDescription, failed: true)
                 return
             }
             guard let store else {

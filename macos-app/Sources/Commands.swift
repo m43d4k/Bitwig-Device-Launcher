@@ -40,13 +40,11 @@ private enum ControllerClient {
 enum InsertionClient {
     enum Mode: String {
         case standard = "insert"
-        case verified = "insert-verified"
         case collapsed = "insert-collapsed"
 
         var acceptedPrefix: String {
             switch self {
             case .standard: "accepted result_unverified position="
-            case .verified: "accepted inserted position="
             case .collapsed: "accepted collapsed position="
             }
         }
@@ -72,40 +70,70 @@ enum InsertionClient {
 
     struct BatchItem {
         let card: DeviceCard
+        let target: String
         let collapse: Bool
         let hideWindow: Bool
+        fileprivate let payload: String
+
+        init(card: DeviceCard, target: String, collapse: Bool, hideWindow: Bool, store: LibraryStore) throws {
+            let payload = try InsertionClient.payload(for: card, store: store)
+            guard payload.utf8.count <= 1024,
+                  !payload.unicodeScalars.contains(where: {
+                      (0...31).contains($0.value) || (127...159).contains($0.value)
+                  }) else {
+                throw LauncherError("Invalid device ID or preset path.")
+            }
+            self.card = card
+            self.target = target
+            self.collapse = collapse
+            self.hideWindow = hideWindow
+            self.payload = payload
+        }
     }
 
     static func insertBatch(
-        _ items: [BatchItem], position: InsertPosition, store: LibraryStore,
+        _ items: [BatchItem], position: InsertPosition,
         baseURL: URL = ControllerClient.baseURL
     ) async throws -> [CommandReply] {
-        guard items.count <= 129 else { throw LauncherError("The insertion chain is too large.") }
-        let rows = try items.map { item in
-            let id = try payload(for: item.card, store: store)
-            guard id.utf8.count <= 1024, !id.contains("\n"), !id.contains("\t") else {
-                throw LauncherError("Invalid device ID or preset path.")
-            }
+        let rows = items.map { item in
             let flags = (item.collapse ? "c" : "") + (item.hideWindow ? "h" : "")
-            return "\(item.card.format.rawValue)\t\(flags)\t\(id)"
+            return "\(item.card.format.rawValue)\t\(flags)\t\(item.payload)"
         }
-        let response = try await ControllerClient.post(
-            to: baseURL.appendingPathComponent("insert-batch"),
-            body: rows.joined(separator: "\n"),
-            headers: ["X-Bitwig-Device-Launcher-Position": position.rawValue],
-            timeout: Double(items.count) * 3 + 6
-        )
+        let response: ControllerClient.Response
+        do {
+            response = try await ControllerClient.post(
+                to: baseURL.appendingPathComponent("insert-batch"),
+                body: rows.joined(separator: "\n"),
+                headers: ["X-Bitwig-Device-Launcher-Position": position.rawValue],
+                timeout: Double(items.count) * 4.5 + 6
+            )
+        } catch {
+            throw LauncherError("Insertion batch · \(error.localizedDescription) · confirmed_insertions=unknown")
+        }
         let lines = response.message.components(separatedBy: "\n")
-        guard [202, 409].contains(response.http?.statusCode ?? 0), lines.count <= items.count else {
-            throw LauncherError(response.message)
+        let status = response.http?.statusCode
+        if status == 400 {
+            let row = response.message.split(separator: " ").first { $0.hasPrefix("item=") }
+                .flatMap { Int($0.dropFirst("item=".count)) }
+            let target = row.flatMap { (1...items.count).contains($0) ? items[$0 - 1].target : nil }
+            throw LauncherError("\(target ?? "Insertion batch") · \(response.message)")
         }
 
-        let replies = zip(items, lines).map { item, line in
-            let mode: Mode = item.collapse ? .collapsed : .verified
-            return CommandReply(message: line, accepted: line.hasPrefix(mode.acceptedPrefix))
+        guard lines.count <= items.count, [202, 409, 503].contains(status ?? 0) else {
+            throw LauncherError("Insertion batch · \(response.message) · confirmed_insertions=unknown")
         }
-        if replies.allSatisfy(\.accepted), replies.count != items.count || response.http?.statusCode != 202 {
-            throw LauncherError("The Bitwig extension returned an incomplete insertion response.")
+        let replies = zip(items, lines).map { item, line in
+            let prefix = item.collapse ? Mode.collapsed.acceptedPrefix : "accepted inserted position="
+            if line.hasPrefix(prefix) {
+                return CommandReply(message: line, accepted: true)
+            }
+            let count = line.contains(" confirmed_insertions=") ? "" : " · confirmed_insertions=unknown"
+            return CommandReply(message: "\(item.target) · \(line)\(count)", accepted: false)
+        }
+        let complete = status == 202 && replies.count == items.count && replies.allSatisfy(\.accepted)
+        let stopped = status != 202 && replies.last?.accepted == false && replies.dropLast().allSatisfy(\.accepted)
+        guard complete || stopped else {
+            throw LauncherError("Insertion batch · Unexpected response · confirmed_insertions=unknown")
         }
         return replies
     }
@@ -132,7 +160,11 @@ struct InsertCommand {
     private let position: InsertPosition?
     private let allModifiers: Set<Modifier>
 
-    private init?(options: [Option]) {
+    private static func invalidArgument(_ name: String, _ reason: String) -> LauncherError {
+        LauncherError("Insertion argument \(name.debugDescription) · \(reason) · confirmed_insertions=0")
+    }
+
+    private init(options: [Option]) throws {
         var devices: [(format: DeviceFormat, id: String, modifiers: Set<Modifier>)] = []
         var format: DeviceFormat?
         var ids: [(id: String, modifiers: Set<Modifier>)] = []
@@ -140,15 +172,19 @@ struct InsertCommand {
         var allModifiers: Set<Modifier> = []
         for option in options {
             if let modifier = Modifier(rawValue: option.name) {
-                guard option.value == nil, allModifiers.insert(modifier).inserted else { return nil }
+                guard option.value == nil, allModifiers.insert(modifier).inserted else {
+                    throw Self.invalidArgument(option.name, "Unexpected value or duplicate modifier")
+                }
                 continue
             }
-            guard let value = option.value else { return nil }
+            guard let value = option.value else { throw Self.invalidArgument(option.name, "Missing value") }
             switch option.name {
             case "format":
-                guard let next = DeviceFormat(rawValue: value), next != .unassigned else { return nil }
+                guard let next = DeviceFormat(rawValue: value), next != .unassigned else {
+                    throw Self.invalidArgument("format", "Unsupported format \(value.debugDescription)")
+                }
                 if let format {
-                    guard !ids.isEmpty else { return nil }
+                    guard !ids.isEmpty else { throw Self.invalidArgument("device-id", "Missing ID before next format") }
                     devices.append(contentsOf: ids.map { (format, $0.id, $0.modifiers) })
                     ids.removeAll()
                 }
@@ -156,13 +192,16 @@ struct InsertCommand {
             case "device-id":
                 ids.append((value, option.modifiers))
             case "position":
-                guard position == nil, let next = InsertPosition(rawValue: value.capitalized) else { return nil }
+                guard position == nil, let next = InsertPosition(rawValue: value.capitalized) else {
+                    throw Self.invalidArgument("position", "Invalid or duplicate position \(value.debugDescription)")
+                }
                 position = next
             default:
-                return nil
+                throw Self.invalidArgument(option.name, "Unknown argument")
             }
         }
-        guard let format, !ids.isEmpty else { return nil }
+        guard let format else { throw Self.invalidArgument("format", "Missing format") }
+        guard !ids.isEmpty else { throw Self.invalidArgument("device-id", "Missing ID") }
         devices.append(contentsOf: ids.map { (format, $0.id, $0.modifiers) })
         self.devices = devices
         self.position = position
@@ -177,26 +216,30 @@ struct InsertCommand {
         return true
     }
 
-    init?(arguments: ArraySlice<String>) {
+    init(arguments: ArraySlice<String>) throws {
         var remaining = arguments
         var options: [Option] = []
         var previousIDs: Range<Int>?
         var hasIDs = false
         while let flag = remaining.popFirst() {
-            guard flag.hasPrefix("--") else { return nil }
+            guard flag.hasPrefix("--") else { throw Self.invalidArgument(flag, "Expected an option") }
             let option = String(flag.dropFirst(2))
             if option == "hide-window", let previousIDs {
-                guard Self.apply(.hideWindow, to: previousIDs, in: &options) else { return nil }
+                guard Self.apply(.hideWindow, to: previousIDs, in: &options) else {
+                    throw Self.invalidArgument(flag, "Duplicate modifier")
+                }
                 continue
             }
             if let modifier = Modifier(rawValue: option) {
-                guard modifier != .hideWindow || !hasIDs else { return nil }
+                guard modifier != .hideWindow || !hasIDs else {
+                    throw Self.invalidArgument(flag, "Place before the first ID or immediately after the target IDs")
+                }
                 options.append(Option(name: option, value: nil))
                 continue
             }
             guard let value = remaining.popFirst(),
                   !["--format", "--device-id", "--position", "--collapse", "--hide-window"].contains(value)
-            else { return nil }
+            else { throw Self.invalidArgument(flag, "Missing value") }
             let start = options.count
             options.append(Option(name: option, value: value))
             if option == "device-id" {
@@ -210,44 +253,58 @@ struct InsertCommand {
                 previousIDs = nil
             }
         }
-        self.init(options: options)
+        try self.init(options: options)
     }
 
-    init?(url: URL) {
+    init(url: URL) throws {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.scheme == LauncherCommand.scheme, components.host == "insert",
               components.percentEncodedPath.isEmpty, components.fragment == nil,
               components.user == nil, components.password == nil, components.port == nil,
-              let items = components.percentEncodedQueryItems else { return nil }
+              let items = components.percentEncodedQueryItems else {
+            throw Self.invalidArgument("URL", "Invalid insert URL or missing query")
+        }
         var options: [Option] = []
         var previousIDs: Range<Int>?
         var hasIDs = false
         for item in items {
-            guard let name = item.name.removingPercentEncoding else { return nil }
+            guard let name = item.name.removingPercentEncoding else {
+                throw Self.invalidArgument(item.name, "Invalid URL encoding")
+            }
             let start = options.count
             if let modifier = Modifier(rawValue: name) {
-                guard item.value == nil else { return nil }
+                guard item.value == nil else { throw Self.invalidArgument(name, "A modifier takes no value") }
                 if let previousIDs {
-                    guard Self.apply(modifier, to: previousIDs, in: &options) else { return nil }
+                    guard Self.apply(modifier, to: previousIDs, in: &options) else {
+                        throw Self.invalidArgument(name, "Duplicate modifier")
+                    }
                 } else {
-                    guard modifier == .hideWindow, !hasIDs else { return nil }
+                    guard modifier == .hideWindow, !hasIDs else {
+                        throw Self.invalidArgument(name, "Place after device-id or device-ids")
+                    }
                     options.append(Option(name: name, value: nil))
                 }
                 continue
             }
             switch name {
             case "device-ids":
-                guard let value = item.value, !value.isEmpty else { return nil }
+                guard let value = item.value, !value.isEmpty else {
+                    throw Self.invalidArgument(name, "Missing ID list")
+                }
                 // Split before decoding so %2C can be part of an individual ID.
                 for part in value.split(separator: ",", omittingEmptySubsequences: false) {
-                    guard let id = String(part).removingPercentEncoding, !id.isEmpty else { return nil }
+                    guard let id = String(part).removingPercentEncoding, !id.isEmpty else {
+                        throw Self.invalidArgument(name, "Missing or invalid ID at list position \(options.count - start + 1)")
+                    }
                     options.append(Option(name: "device-id", value: id))
                 }
                 previousIDs = start..<options.count
                 hasIDs = true
             default:
                 let value = item.value?.removingPercentEncoding
-                guard item.value == nil || value != nil else { return nil }
+                guard item.value == nil || value != nil else {
+                    throw Self.invalidArgument(name, "Invalid URL encoding")
+                }
                 options.append(Option(name: name, value: value))
                 if name == "device-id" {
                     previousIDs = start..<options.count
@@ -257,40 +314,48 @@ struct InsertCommand {
                 }
             }
         }
-        self.init(options: options)
+        try self.init(options: options)
     }
 
     @MainActor
     func run(
-        library: LauncherLibrary, store: LibraryStore, report: (DeviceCard, CommandReply) -> Void
+        library: LauncherLibrary, store: LibraryStore, baseURL: URL = ControllerClient.baseURL,
+        report: (DeviceCard, CommandReply) -> Void
     ) async throws -> Bool {
         let position = position ?? library.position
-        if allModifiers.contains(.hideWindow) || devices.contains(where: {
+        if devices.count > 1 || allModifiers.contains(.hideWindow) || devices.contains(where: {
             $0.modifiers.contains(.hideWindow)
         }) {
-            let items = try devices.map { device in
-                let card = try library.registeredCard(format: device.format, id: device.id)
-                let modifiers = allModifiers.union(device.modifiers)
-                return InsertionClient.BatchItem(card: card, collapse: modifiers.contains(.collapse),
-                                                 hideWindow: modifiers.contains(.hideWindow))
+            guard devices.count <= 129 else {
+                throw LauncherError("Insertion batch · The insertion chain is too large · confirmed_insertions=0")
             }
-            let replies = try await InsertionClient.insertBatch(items, position: position, store: store)
+            let items = try devices.enumerated().map { index, device in
+                let target = "Item \(index + 1) (\(device.format.rawValue) \(device.id.debugDescription))"
+                do {
+                    let card = try library.registeredCard(format: device.format, id: device.id)
+                    let modifiers = allModifiers.union(device.modifiers)
+                    return try InsertionClient.BatchItem(
+                        card: card, target: target, collapse: modifiers.contains(.collapse),
+                        hideWindow: modifiers.contains(.hideWindow), store: store
+                    )
+                } catch {
+                    throw LauncherError("\(target) · \(error.localizedDescription) · confirmed_insertions=0")
+                }
+            }
+            let replies = try await InsertionClient.insertBatch(items, position: position, baseURL: baseURL)
             for (item, reply) in zip(items, replies) {
                 report(item.card, reply)
             }
             return replies.count == items.count && replies.allSatisfy(\.accepted)
         }
 
-        let defaultMode: InsertionClient.Mode = devices.count > 1 ? .verified : .standard
-        for device in devices {
-            let card = try library.registeredCard(format: device.format, id: device.id)
-            let collapse = allModifiers.contains(.collapse) || device.modifiers.contains(.collapse)
-            let reply = await InsertionClient.insert(card: card, position: position, store: store,
-                                                     mode: collapse ? .collapsed : defaultMode)
-            report(card, reply)
-            guard reply.accepted else { return false }
-        }
-        return true
+        let device = devices[0]
+        let card = try library.registeredCard(format: device.format, id: device.id)
+        let collapse = allModifiers.contains(.collapse) || device.modifiers.contains(.collapse)
+        let reply = await InsertionClient.insert(card: card, position: position, store: store,
+                                                 mode: collapse ? .collapsed : .standard, baseURL: baseURL)
+        report(card, reply)
+        return reply.accepted
     }
 }
 
@@ -436,8 +501,8 @@ enum LauncherCommand {
             if arguments.first == "device" {
                 return try await runDeviceCommand(arguments.dropFirst())
             }
-            guard arguments.first == "insert",
-                  let command = InsertCommand(arguments: arguments.dropFirst()) else { throw usage }
+            guard arguments.first == "insert" else { throw usage }
+            let command = try InsertCommand(arguments: arguments.dropFirst())
             guard let store = LibraryStore.configured else {
                 throw LauncherError("Open Device Launcher and choose the Bitwig My Library folder first.")
             }

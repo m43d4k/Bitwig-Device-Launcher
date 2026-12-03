@@ -23,6 +23,8 @@ bash macos-app/build.sh
 bash controller-extension/build.sh
 ```
 
+挿入処理の回帰テストは、リポジトリのルートから `bash macos-app/test.sh` と `bash controller-extension/test.sh` で実行できる。
+
 ### 2. Controller Extensionの登録
 
 以下のファイルをBitwig Studioにドラッグ＆ドロップする。
@@ -149,7 +151,13 @@ open -g 'bitwig-device-launcher://insert?'\
 'position=end'
 ```
 
-複数挿入では、各デバイスの挿入完了を確認してから次へ進む。確認に失敗した場合は後続の挿入を中止する。`position=end` では指定順に末尾へ追加される。`position=right` は各挿入時点で選択中のデバイスを基準にする。
+`position=right` では、開始時に選択したデバイスの右に指定順で挿入する。`position=end` と、トラック内でデバイスが未選択の場合は、チェーン末尾に指定順で追加する。`collapse` と `hide-window` は表示状態に適用される。
+
+複数挿入と `hide-window` 付きの単体挿入では、全件の引数、ライブラリへの登録、プリセットの解決結果を事前に検証する。事前検証エラーでは挿入を開始しない。開始後は1件ごとに挿入と指定された表示処理を確認してから次へ進む。失敗時は後続を中止し、挿入済みデバイスは残す。
+
+一括挿入のエラーには、失敗した対象と理由、挿入を確認できた件数（`confirmed_insertions`）が含まれる。挿入を確認したあとに表示処理が失敗したデバイスも、この件数に含まれる。挿入自体を確認できなかった場合、そのデバイスはすでに追加されていることがある。応答を取得できない場合の件数は `unknown` になる。
+
+通常の単体挿入は要求受理時、`collapse` のみを指定した単体挿入は挿入と折りたたみを確認した時点で成功を返す。`hide-window` 付きでは、対象ウィンドウと、併用した場合は折りたたみも確認してから成功を返す。
 
 ### 折りたたんで挿入
 
@@ -183,7 +191,7 @@ open -g 'bitwig-device-launcher://insert?format=vst3&device-ids=ID_A,ID_B&hide-w
 open -g 'bitwig-device-launcher://insert?format=clap&device-id=ID_A&hide-window&device-id=ID_B'
 ```
 
-CLIでは同じ位置に `--hide-window` を置く。指定順に挿入し、挿入完了後に対象のプラグインウィンドウを閉じる。`position=right` では開始時に選択したデバイスの右に指定順で並ぶ。プラグインウィンドウは挿入時に一時的に表示されることがある。
+CLIでは同じ位置に `--hide-window` を置く。対象デバイスの挿入を確認したあとでプラグインウィンドウを閉じ、閉じた状態を確認してから次の挿入に進む。プラグインウィンドウは挿入時に一時的に表示されることがある。
 
 ### プリセットの挿入
 
