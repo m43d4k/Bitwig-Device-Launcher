@@ -117,7 +117,7 @@ open -g 'bitwig-device-launcher://insert?format=vst3&device-id=YOUR_VST3_DEVICE_
 `format` には `bitwig-native`、`vst3`、`clap`、`vst2`、`bitwig-preset` を指定できる。
 
 挿入位置を指定するには `position=end`（末尾）または `position=right`（選択中のデバイスの右）を付ける。省略時はエディターの `Insert position` を使う。
-複数のIDは `device-ids` にカンマ区切りで並べる。同じ位置設定で指定順に挿入を要求する。
+複数のIDは `device-ids` にカンマ区切りで並べる。指定順に1件ずつ挿入を確認し、確認できなければ後続を止める。
 
 ```bash
 open -g 'bitwig-device-launcher://insert?format=vst3&device-ids=ID_A,ID_B,ID_C&position=end'
@@ -135,10 +135,16 @@ CLIでは、アプリに含まれる実行ファイル `DeviceLauncher` に、`-
 DeviceLauncher insert --format vst3 --device-id ID_A ID_B ID_C --position end
 ```
 
-外部コマンドで挿入したデバイスをデバイスパネル内で折りたたむには、URLに `&collapse`、CLIに `--collapse` を付ける。1回の指定で、そのコマンドで追加する全デバイスに適用する。省略時はBitwigの通常の表示状態を使う。
+URLでは、折りたたみたいデバイスの `device-id` の後ろに `&collapse` を付ける。次の例では最初のVST3だけを折りたたみ、残りはBitwigの通常の表示状態で挿入する。
 
 ```bash
-open -g 'bitwig-device-launcher://insert?format=vst3&device-ids=ID_A,ID_B&position=end&collapse'
+open -g 'bitwig-device-launcher://insert?format=vst3&device-id=VST3_ID_A&collapse&format=vst3&device-id=VST3_ID_B&format=bitwig-native&device-id=BITWIG_UUID&position=end'
+```
+
+`device-ids` の後ろに付けると、そのリストの全デバイスを折りたたむ。CLIでは `--collapse` が呼び出し全体に適用される。
+
+```bash
+open -g 'bitwig-device-launcher://insert?format=vst3&device-ids=ID_A,ID_B&collapse&position=end'
 ```
 
 Bitwig Nativeの `device-id` は、16進数を `8-4-4-4-12` 桁にハイフンで区切ったUUID。例のUUIDを、カードに登録した `Device ID` に置き換える。

@@ -21,14 +21,14 @@ public final class InsertionTestExtension extends ControllerExtension {
     private static final String RIGHT = "Right";
 
     enum InsertionResult {
-        RIGHT, END, RIGHT_COLLAPSED, END_COLLAPSED, NO_TRACK, PINNED,
+        RIGHT, END, RIGHT_INSERTED, END_INSERTED, RIGHT_COLLAPSED, END_COLLAPSED, NO_TRACK, PINNED,
         TARGET_UNAVAILABLE, CHAIN_TOO_LARGE, INSERTION_UNVERIFIED, COLLAPSE_UNVERIFIED, BUSY
     }
 
     private LocalCommandServer server;
     private ChainControl chain;
     private MasterDeviceControl masterDevices;
-    private CollapsedInsertion collapsedInsertion;
+    private VerifiedInsertion verifiedInsertion;
 
     InsertionTestExtension(InsertionTestDefinition definition, ControllerHost host) {
         super(definition, host);
@@ -56,11 +56,11 @@ public final class InsertionTestExtension extends ControllerExtension {
 
         masterDevices = new MasterDeviceControl(host, host.createMasterTrack(0));
         chain = new ChainControl(host, track, device);
-        collapsedInsertion = new CollapsedInsertion(host, track, device);
+        verifiedInsertion = new VerifiedInsertion(host, track, device);
         try {
             server = new LocalCommandServer(LocalCommandServer.PORT,
                 request -> insertDevice(request, track, device, position.get()),
-                request -> insertCollapsedDevice(request, track, device, position.get()),
+                (request, collapse) -> insertVerifiedDevice(request, track, device, position.get(), collapse),
                 masterDevices::set, masterDevices::toggle, chain, task -> host.scheduleTask(task, 0));
             host.println("External commands listening on 127.0.0.1:" + server.port());
         } catch (IOException e) {
@@ -92,13 +92,13 @@ public final class InsertionTestExtension extends ControllerExtension {
         return destination;
     }
 
-    private CompletableFuture<InsertionResult> insertCollapsedDevice(
-        DeviceInsertion request, CursorTrack track, PinnableCursorDevice device, String defaultPosition
+    private CompletableFuture<InsertionResult> insertVerifiedDevice(
+        DeviceInsertion request, CursorTrack track, PinnableCursorDevice device, String defaultPosition, boolean collapse
     ) {
         String position = request.position() == null ? defaultPosition : request.position();
         InsertionResult destination = destination(track, device, position);
         return switch (destination) {
-            case RIGHT, END -> collapsedInsertion.insert(request, destination == InsertionResult.RIGHT);
+            case RIGHT, END -> verifiedInsertion.insert(request, destination == InsertionResult.RIGHT, collapse);
             default -> CompletableFuture.completedFuture(destination);
         };
     }
@@ -132,9 +132,9 @@ public final class InsertionTestExtension extends ControllerExtension {
             masterDevices.stop();
             masterDevices = null;
         }
-        if (collapsedInsertion != null) {
-            collapsedInsertion.stop();
-            collapsedInsertion = null;
+        if (verifiedInsertion != null) {
+            verifiedInsertion.stop();
+            verifiedInsertion = null;
         }
     }
 

@@ -17,7 +17,7 @@ import com.bitwig.extension.controller.api.PinnableCursorDevice;
 import dev.devicelauncher.DeviceBankSnapshot.DeviceState;
 import dev.devicelauncher.InsertionTestExtension.InsertionResult;
 
-final class CollapsedInsertion {
+final class VerifiedInsertion {
     private static final int BANK_SIZE = 129;
     private static final int POLL_INTERVAL_MS = 25;
     private static final long TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(3_000);
@@ -26,6 +26,7 @@ final class CollapsedInsertion {
         final DeviceInsertion request;
         final String trackId;
         final boolean right;
+        final boolean collapse;
         final DeviceBank bank;
         final long deadline = System.nanoTime() + TIMEOUT_NANOS;
         final CompletableFuture<InsertionResult> reply = new CompletableFuture<>();
@@ -35,10 +36,11 @@ final class CollapsedInsertion {
         List<DeviceState> before;
         List<DeviceState> after;
 
-        Operation(DeviceInsertion request, String trackId, boolean right, DeviceBank bank) {
+        Operation(DeviceInsertion request, String trackId, boolean right, boolean collapse, DeviceBank bank) {
             this.request = request;
             this.trackId = trackId;
             this.right = right;
+            this.collapse = collapse;
             this.bank = bank;
         }
 
@@ -59,7 +61,7 @@ final class CollapsedInsertion {
     private final DeviceBank siblings;
     private Operation pending;
 
-    CollapsedInsertion(ControllerHost host, CursorTrack track, PinnableCursorDevice selection) {
+    VerifiedInsertion(ControllerHost host, CursorTrack track, PinnableCursorDevice selection) {
         this.host = host;
         this.track = track;
         this.selection = selection;
@@ -78,7 +80,7 @@ final class CollapsedInsertion {
         observeWhileInserting(siblings);
     }
 
-    CompletableFuture<InsertionResult> insert(DeviceInsertion request, boolean right) {
+    CompletableFuture<InsertionResult> insert(DeviceInsertion request, boolean right, boolean collapse) {
         if (pending != null) {
             return CompletableFuture.completedFuture(InsertionResult.BUSY);
         }
@@ -86,7 +88,7 @@ final class CollapsedInsertion {
         if (trackId.isBlank()) {
             return CompletableFuture.completedFuture(InsertionResult.TARGET_UNAVAILABLE);
         }
-        var operation = new Operation(request, trackId, right, right ? siblings : trackDevices);
+        var operation = new Operation(request, trackId, right, collapse, right ? siblings : trackDevices);
         pending = operation;
         progress(operation);
         return operation.reply;
@@ -110,7 +112,7 @@ final class CollapsedInsertion {
                 prepareAndInsert(operation);
             } else if (!operation.right || (anchor.exists().get() && anchor.isPinned().get()
                 && anchor.position().get() == operation.index - 1)) {
-                updateDisplay(operation);
+                verifyInsertion(operation);
             }
             if (pending == operation) {
                 host.scheduleTask(() -> progress(operation), POLL_INTERVAL_MS);
@@ -161,7 +163,7 @@ final class CollapsedInsertion {
             ? anchor.afterDeviceInsertionPoint() : track.endOfDeviceChainInsertionPoint());
     }
 
-    private void updateDisplay(Operation operation) {
+    private void verifyInsertion(Operation operation) {
         if (!operation.bank.exists().get()) {
             return;
         }
@@ -175,8 +177,12 @@ final class CollapsedInsertion {
             if (devices.subList(0, index).equals(operation.before.subList(0, index))
                 && devices.subList(index + 1, devices.size())
                     .equals(operation.before.subList(index, operation.before.size()))) {
-                operation.after = devices;
-                operation.bank.getItemAt(index).isExpanded().set(false);
+                if (operation.collapse) {
+                    operation.after = devices;
+                    operation.bank.getItemAt(index).isExpanded().set(false);
+                } else {
+                    complete(operation, operation.right ? InsertionResult.RIGHT_INSERTED : InsertionResult.END_INSERTED);
+                }
             }
         } else if (operation.after.equals(devices) && !operation.bank.getItemAt(index).isExpanded().get()) {
             complete(operation, operation.right ? InsertionResult.RIGHT_COLLAPSED : InsertionResult.END_COLLAPSED);

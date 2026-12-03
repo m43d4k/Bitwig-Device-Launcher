@@ -36,8 +36,22 @@ private enum ControllerClient {
 }
 
 enum InsertionClient {
+    enum Mode: String {
+        case standard = "insert"
+        case verified = "insert-verified"
+        case collapsed = "insert-collapsed"
+
+        var acceptedPrefix: String {
+            switch self {
+            case .standard: "accepted result_unverified position="
+            case .verified: "accepted inserted position="
+            case .collapsed: "accepted collapsed position="
+            }
+        }
+    }
+
     static func insert(
-        card: DeviceCard, position: InsertPosition, store: LibraryStore, collapse: Bool = false,
+        card: DeviceCard, position: InsertPosition, store: LibraryStore, mode: Mode = .standard,
         baseURL: URL = ControllerClient.baseURL
     ) async -> CommandReply {
         do {
@@ -48,14 +62,13 @@ enum InsertionClient {
             } else {
                 payload = id
             }
-            let route = collapse ? "insert-collapsed" : "insert"
+            let route = baseURL.appendingPathComponent(mode.rawValue, isDirectory: true)
             let response = try await ControllerClient.post(
-                to: baseURL.appendingPathComponent(route, isDirectory: true).appendingPathComponent(card.format.rawValue),
+                to: route.appendingPathComponent(card.format.rawValue),
                 body: payload,
                 headers: ["X-Bitwig-Device-Launcher-Position": position.rawValue]
             )
-            let prefix = collapse ? "accepted collapsed position=" : "accepted result_unverified position="
-            return response.reply { $0.hasPrefix(prefix) }
+            return response.reply { $0.hasPrefix(mode.acceptedPrefix) }
         } catch {
             return CommandReply(message: error.localizedDescription, accepted: false)
         }
@@ -63,34 +76,40 @@ enum InsertionClient {
 }
 
 struct InsertCommand {
-    private let devices: [(format: DeviceFormat, id: String)]
-    private let position: InsertPosition?
-    private let collapse: Bool
-
-    private init?(options: [(String, String?)]) {
-        var devices: [(format: DeviceFormat, id: String)] = []
-        var format: DeviceFormat?
-        var ids: [String] = []
-        var position: InsertPosition?
+    private struct Option {
+        let name: String
+        let value: String?
         var collapse = false
-        for (option, value) in options {
-            if option == "collapse" {
-                guard !collapse, value == nil else { return nil }
-                collapse = true
+    }
+
+    private let devices: [(format: DeviceFormat, id: String, collapse: Bool)]
+    private let position: InsertPosition?
+    private let collapseAll: Bool
+
+    private init?(options: [Option]) {
+        var devices: [(format: DeviceFormat, id: String, collapse: Bool)] = []
+        var format: DeviceFormat?
+        var ids: [(id: String, collapse: Bool)] = []
+        var position: InsertPosition?
+        var collapseAll = false
+        for option in options {
+            if option.name == "collapse" {
+                guard !collapseAll, option.value == nil else { return nil }
+                collapseAll = true
                 continue
             }
-            guard let value else { return nil }
-            switch option {
+            guard let value = option.value else { return nil }
+            switch option.name {
             case "format":
                 guard let next = DeviceFormat(rawValue: value), next != .unassigned else { return nil }
                 if let format {
                     guard !ids.isEmpty else { return nil }
-                    devices.append(contentsOf: ids.map { (format, $0) })
+                    devices.append(contentsOf: ids.map { (format, $0.id, $0.collapse) })
                     ids.removeAll()
                 }
                 format = next
             case "device-id":
-                ids.append(value)
+                ids.append((value, option.collapse))
             case "position":
                 guard position == nil, let next = InsertPosition(rawValue: value.capitalized) else { return nil }
                 position = next
@@ -99,28 +118,28 @@ struct InsertCommand {
             }
         }
         guard let format, !ids.isEmpty else { return nil }
-        devices.append(contentsOf: ids.map { (format, $0) })
+        devices.append(contentsOf: ids.map { (format, $0.id, $0.collapse) })
         self.devices = devices
         self.position = position
-        self.collapse = collapse
+        self.collapseAll = collapseAll
     }
 
     init?(arguments: ArraySlice<String>) {
         var remaining = arguments
-        var options: [(String, String?)] = []
+        var options: [Option] = []
         while let flag = remaining.popFirst() {
             guard flag.hasPrefix("--") else { return nil }
             let option = String(flag.dropFirst(2))
             if option == "collapse" {
-                options.append((option, nil))
+                options.append(Option(name: option, value: nil))
                 continue
             }
             guard let value = remaining.popFirst(),
                   !["--format", "--device-id", "--position", "--collapse"].contains(value) else { return nil }
-            options.append((option, value))
+            options.append(Option(name: option, value: value))
             if option == "device-id" {
                 while let id = remaining.first, !id.hasPrefix("--") {
-                    options.append((option, id))
+                    options.append(Option(name: option, value: id))
                     remaining.removeFirst()
                 }
             }
@@ -134,20 +153,35 @@ struct InsertCommand {
               components.percentEncodedPath.isEmpty, components.fragment == nil,
               components.user == nil, components.password == nil, components.port == nil,
               let items = components.percentEncodedQueryItems else { return nil }
-        var options: [(String, String?)] = []
+        var options: [Option] = []
+        var previousIDs: Range<Int>?
         for item in items {
             guard let name = item.name.removingPercentEncoding else { return nil }
-            guard name == "device-ids" else {
+            let start = options.count
+            switch name {
+            case "collapse":
+                guard item.value == nil, let previousIDs,
+                      !options[previousIDs.lowerBound].collapse else { return nil }
+                for index in previousIDs {
+                    options[index].collapse = true
+                }
+            case "device-ids":
+                guard let value = item.value, !value.isEmpty else { return nil }
+                // Split before decoding so %2C can be part of an individual ID.
+                for part in value.split(separator: ",", omittingEmptySubsequences: false) {
+                    guard let id = String(part).removingPercentEncoding, !id.isEmpty else { return nil }
+                    options.append(Option(name: "device-id", value: id))
+                }
+                previousIDs = start..<options.count
+            default:
                 let value = item.value?.removingPercentEncoding
                 guard item.value == nil || value != nil else { return nil }
-                options.append((name, value))
-                continue
-            }
-            guard let value = item.value else { return nil }
-            // Split before decoding so %2C can be part of an individual ID.
-            for part in value.split(separator: ",", omittingEmptySubsequences: false) {
-                guard let id = String(part).removingPercentEncoding, !id.isEmpty else { return nil }
-                options.append(("device-id", id))
+                options.append(Option(name: name, value: value))
+                if name == "device-id" {
+                    previousIDs = start..<options.count
+                } else if name == "format" {
+                    previousIDs = nil
+                }
             }
         }
         self.init(options: options)
@@ -158,9 +192,11 @@ struct InsertCommand {
         library: LauncherLibrary, store: LibraryStore, report: (DeviceCard, CommandReply) -> Void
     ) async throws -> Bool {
         let position = position ?? library.position
-        for (format, id) in devices {
-            let card = try library.registeredCard(format: format, id: id)
-            let reply = await InsertionClient.insert(card: card, position: position, store: store, collapse: collapse)
+        let defaultMode: InsertionClient.Mode = devices.count > 1 ? .verified : .standard
+        for device in devices {
+            let card = try library.registeredCard(format: device.format, id: device.id)
+            let mode: InsertionClient.Mode = collapseAll || device.collapse ? .collapsed : defaultMode
+            let reply = await InsertionClient.insert(card: card, position: position, store: store, mode: mode)
             report(card, reply)
             guard reply.accepted else { return false }
         }
