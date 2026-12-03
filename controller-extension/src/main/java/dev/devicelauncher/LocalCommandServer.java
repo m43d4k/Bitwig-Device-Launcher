@@ -245,7 +245,7 @@ final class LocalCommandServer implements AutoCloseable {
             case TARGET_UNAVAILABLE -> new Reply(409, "error insertion_target_unavailable");
             case CHAIN_TOO_LARGE -> new Reply(409, "error insertion_chain_too_large");
             case INSERTION_UNVERIFIED -> new Reply(409, "error insertion_unverified result_unknown");
-            case COLLAPSE_UNVERIFIED -> new Reply(409, "error collapse_unverified result_unknown");
+            case COLLAPSE_UNVERIFIED -> new Reply(409, "error collapse_unverified inserted");
             case WINDOW_HIDE_UNVERIFIED -> new Reply(409, "error window_hide_unverified inserted");
             case BUSY -> new Reply(503, "error controller_busy");
         };
@@ -257,14 +257,10 @@ final class LocalCommandServer implements AutoCloseable {
         for (InsertionResult result : results) {
             Reply reply = insertionReply(result);
             if (reply.status() != 202) {
-                String message = reply.message();
-                if (result == InsertionResult.COLLAPSE_UNVERIFIED) {
-                    message = "error collapse_unverified inserted";
-                    confirmed++;
-                } else if (result == InsertionResult.WINDOW_HIDE_UNVERIFIED) {
+                if (result == InsertionResult.COLLAPSE_UNVERIFIED || result == InsertionResult.WINDOW_HIDE_UNVERIFIED) {
                     confirmed++;
                 }
-                messages.add(message + " confirmed_insertions=" + confirmed);
+                messages.add(reply.message() + " confirmed_insertions=" + confirmed);
                 return new Reply(reply.status(), String.join("\n", messages));
             }
             confirmed++;

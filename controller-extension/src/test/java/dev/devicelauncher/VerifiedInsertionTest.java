@@ -36,6 +36,7 @@ public final class VerifiedInsertionTest {
         orderedRight(true);
         orderedEnd();
         collapsedSingle();
+        singleInsertionReplies();
         stopsAtFailure(InsertionResult.INSERTION_UNVERIFIED, "", "insertion_unverified result_unknown", 1);
         stopsAtFailure(InsertionResult.COLLAPSE_UNVERIFIED, "c", "collapse_unverified inserted", 2);
         stopsAtFailure(InsertionResult.WINDOW_HIDE_UNVERIFIED, "h", "window_hide_unverified inserted", 2);
@@ -65,9 +66,34 @@ public final class VerifiedInsertionTest {
         var fixture = new Fixture();
         var reply = fixture.insertion.insert(step("A", true, false).request(), false, true);
         check(!reply.isDone(), "a collapse request waits for verification");
+        fixture.tasks.removeFirst().run();
+        check(!fixture.devices.getLast().expanded && !reply.isDone(), "collapse success waits for readback");
         fixture.finish(reply);
         check(reply.join() == InsertionResult.END_COLLAPSED && !fixture.devices.getLast().expanded,
             "single collapse confirmed");
+    }
+
+    private static void singleInsertionReplies() throws Exception {
+        try (var server = new LocalCommandServer(0, request -> InsertionResult.END, (request, collapse) -> {
+            check(collapse, "the collapse route must request folding");
+            return CompletableFuture.completedFuture(switch (request.label()) {
+                case "missing" -> InsertionResult.INSERTION_UNVERIFIED;
+                case "expanded" -> InsertionResult.COLLAPSE_UNVERIFIED;
+                case "collapsed" -> InsertionResult.END_COLLAPSED;
+                default -> throw new AssertionError("Unexpected test insertion: " + request.label());
+            });
+        }, null, null, null, null, Runnable::run)) {
+            String collapseRoute = "/insert-collapsed/clap";
+            checkReply(post(server.port(), collapseRoute, "missing"), 409, "error insertion_unverified result_unknown");
+            checkReply(post(server.port(), collapseRoute, "collapsed"), 202, "accepted collapsed position=End");
+            checkReply(post(server.port(), "/insert/clap", "ordinary"), 202, "accepted result_unverified position=End");
+            checkReply(post(server.port(), collapseRoute, "expanded"), 409, "error collapse_unverified inserted");
+        }
+    }
+
+    private static void checkReply(HttpResponse<String> reply, int status, String message) {
+        check(reply.statusCode() == status && reply.body().equals(message + "\n"),
+            "expected " + status + " " + message + ", got " + reply.statusCode() + " " + reply.body());
     }
 
     private static void stopsAtFailure(InsertionResult expected, String flags, String error, int count)
@@ -115,7 +141,11 @@ public final class VerifiedInsertionTest {
     }
 
     private static HttpResponse<String> post(int port, String body) throws Exception {
-        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/insert-batch"))
+        return post(port, "/insert-batch", body);
+    }
+
+    private static HttpResponse<String> post(int port, String path, String body) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
             .header("X-Bitwig-Device-Launcher", "1")
             .header("X-Bitwig-Device-Launcher-Position", "End")
             .POST(HttpRequest.BodyPublishers.ofString(body)).build();
