@@ -121,6 +121,7 @@ open -g 'bitwig-device-launcher://insert?format=vst3&device-id=VST3_ID'
 | `device-id` | デバイスID（1件） |
 | `device-ids` | デバイスID（カンマ区切りで複数件） |
 | `position` | `end` / `right`（省略時はエディターの設定） |
+| `wait` | デバイスの挿入を確認してから結果を通知する |
 | `collapse` | 直前のIDまたはIDリストを折りたたむ |
 | `hide-window` | 挿入完了後に対象のプラグインウィンドウを閉じる |
 
@@ -158,6 +159,17 @@ open -g 'bitwig-device-launcher://insert?'\
 一括挿入のエラーには、失敗した対象と理由、挿入を確認できた件数（`confirmed_insertions`）が含まれる。挿入を確認したあとに表示処理が失敗したデバイスも、この件数に含まれる。挿入自体を確認できなかった場合、そのデバイスはすでに追加されていることがある。応答を取得できない場合の件数は `unknown` になる。
 
 通常の単体挿入は要求受理時、`collapse` のみを指定した単体挿入は挿入と折りたたみを確認した時点で成功を返す。`hide-window` 付きでは、対象ウィンドウと、併用した場合は折りたたみも確認してから成功を返す。
+
+### 挿入の完了を待つ
+
+CLIの `--wait` またはURLの `&wait` を指定すると、単体挿入でも挿入を確認してから成功を返す。複数挿入や `collapse`・`hide-window` 付きでは、既存の確認処理を使う。
+
+```bash
+DeviceLauncher insert --wait --format vst3 --device-id ID_A
+open -g 'bitwig-device-launcher://insert?format=vst3&device-id=ID_A&wait'
+```
+
+スクリプトで後続処理を制御する場合はCLIを使う。確認成功なら終了コード `0`、確認失敗や通信エラーなら `1` を返す。URLの確認結果はアクティビティログに表示される。`open` の終了コードはURLをアプリに渡せたかどうかを示す。
 
 ### 折りたたんで挿入
 

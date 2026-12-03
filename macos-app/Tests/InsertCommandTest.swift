@@ -5,6 +5,8 @@ private final class ControllerStub: URLProtocol {
     static var payloads: [Data] = []
     static var status = 202
     static var body = ""
+    static var error: URLError?
+    static var deferResponse: ((ControllerStub) -> Void)?
 
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "controller.test" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -26,6 +28,18 @@ private final class ControllerStub: URLProtocol {
             }
             Self.payloads.append(body)
         }
+        if let deferResponse = Self.deferResponse {
+            deferResponse(self)
+        } else {
+            sendResponse()
+        }
+    }
+
+    func sendResponse() {
+        if let error = Self.error {
+            client?.urlProtocol(self, didFailWithError: error)
+            return
+        }
         let response = HTTPURLResponse(url: request.url!, statusCode: Self.status, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(Self.body.utf8))
@@ -34,18 +48,20 @@ private final class ControllerStub: URLProtocol {
 
     override func stopLoading() {}
 
-    static func respond(_ body: String, status: Int = 202) {
+    static func respond(_ body: String, status: Int = 202, error: URLError? = nil) {
         requests = []
         payloads = []
         self.status = status
         self.body = body
+        self.error = error
+        deferResponse = nil
     }
 }
 
 @main
 struct InsertCommandTest {
     private static let baseURL = URL(string: "http://controller.test")!
-    private static let cards = ["A", "B", "C", "--collapse-group"]
+    private static let cards = ["A", "B", "C", "--collapse-group", "--wait"]
         .map { DeviceCard(title: $0, format: .clap, deviceID: $0) }
         + [DeviceCard(title: "Missing", format: .preset, deviceID: "Missing.bwpreset")]
 
@@ -60,6 +76,11 @@ struct InsertCommandTest {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let store = LibraryStore(myLibrary: folder)
+        try store.save(library)
+
+        let activity = ActivityLog(directory: folder.appendingPathComponent("Activity"))
+        try await waitForCLIReply(store, activity)
+        try await waitRequests(library, store)
 
         for (options, route, payload, reply) in [
             (["--format", "clap", "--device-id", "A"], "/insert/clap", "A", "accepted result_unverified position=End"),
@@ -69,6 +90,8 @@ struct InsertCommandTest {
              "clap\th\tA", "accepted inserted position=End"),
             (["--format", "clap", "--device-id", "--collapse-group"], "/insert/clap",
              "--collapse-group", "accepted result_unverified position=End"),
+            (["--format", "clap", "--device-id", "--wait"], "/insert/clap",
+             "--wait", "accepted result_unverified position=End"),
             (["--format", "clap", "--device-id", "A", "--collapse-group"], "/insert-collapsed/clap",
              "A", "accepted collapsed position=End")
         ] {
@@ -128,6 +151,93 @@ struct InsertCommandTest {
         precondition(!accepted && replies.count == 2)
         precondition(replies[1].message.contains("Item 2 (clap \"B\")"))
         precondition(replies[1].message.contains("window_hide_unverified inserted confirmed_insertions=2"))
+    }
+
+    @MainActor
+    private static func waitForCLIReply(_ store: LibraryStore, _ activity: ActivityLog) async throws {
+        let arguments = ["insert", "--format", "clap", "--device-id", "A"]
+        ControllerStub.respond("accepted result_unverified position=End")
+        let ordinaryCode = await LauncherCommand.run(arguments, store: store, baseURL: baseURL, activity: activity)
+        precondition(ordinaryCode == 0 && ControllerStub.requests.first?.url?.path == "/insert/clap")
+
+        let waitingArguments = arguments + ["--wait"]
+        for (body, status, expectedCode) in [
+            ("accepted inserted position=End", 202, Int32(0)),
+            ("error insertion_unverified result_unknown", 409, Int32(1))
+        ] {
+            ControllerStub.respond(body, status: status)
+            let (requests, incoming) = AsyncStream.makeStream(of: ControllerStub.self)
+            ControllerStub.deferResponse = { incoming.yield($0) }
+            var finished = false
+            let cli = Task { @MainActor in
+                let code = await LauncherCommand.run(
+                    waitingArguments, store: store, baseURL: baseURL, activity: activity
+                )
+                finished = true
+                incoming.finish()
+                return code
+            }
+            var iterator = requests.makeAsyncIterator()
+            guard let pending = await iterator.next() else {
+                preconditionFailure("CLI exited before sending its insertion request")
+            }
+            precondition(pending.request.url?.path == "/insert-verified/clap")
+            try await Task.sleep(for: .milliseconds(100))
+            precondition(!finished, "CLI exited before receiving the insertion reply")
+            pending.sendResponse()
+            let code = await cli.value
+            precondition(code == expectedCode)
+            let loggedReply = try activity.recent().first
+            precondition(loggedReply?.message == "A · \(body)" && loggedReply?.failed == (expectedCode != 0))
+        }
+
+        ControllerStub.respond("", error: URLError(.timedOut))
+        let code = await LauncherCommand.run(waitingArguments, store: store, baseURL: baseURL, activity: activity)
+        precondition(code == 1)
+        let timeoutReply = try activity.recent().first?.message
+        precondition(timeoutReply == "A · \(URLError(.timedOut).localizedDescription)")
+        precondition(ControllerStub.requests.first?.timeoutInterval == 5)
+    }
+
+    @MainActor
+    private static func waitRequests(_ library: LauncherLibrary, _ store: LibraryStore) async throws {
+        for (options, query, path, payload, reply) in [
+            (["--device-id", "A", "--wait"], "device-id=A&wait", "/insert-verified/clap",
+             "A", "accepted inserted position=End"),
+            (["--wait", "--device-id", "A", "--collapse-group"], "wait&device-id=A&collapse", "/insert-collapsed/clap",
+             "A", "accepted collapsed position=End"),
+            (["--device-id", "A", "--wait", "--hide-window"], "device-id=A&wait&hide-window", "/insert-batch",
+             "clap\th\tA", "accepted inserted position=End"),
+            (["--wait", "--device-id", "A", "--collapse-group", "--hide-window"],
+             "wait&device-id=A&collapse&hide-window", "/insert-batch", "clap\tch\tA", "accepted collapsed position=End"),
+            (["--device-id", "A", "B", "--wait"], "device-ids=A,B&wait", "/insert-batch",
+             "clap\t\tA\nclap\t\tB", "accepted inserted position=End\naccepted inserted position=End")
+        ] {
+            let arguments = ["--format", "clap"] + options
+            for command in [try InsertCommand(arguments: arguments[...]),
+                            try InsertCommand(url: url("format=clap&" + query))] {
+                ControllerStub.respond(reply)
+                let (accepted, replies) = try await run(command, library, store)
+                precondition(accepted && replies.map(\.message) == reply.components(separatedBy: "\n"))
+                precondition(ControllerStub.requests.count == 1)
+                let request = ControllerStub.requests[0]
+                precondition(request.httpMethod == "POST" && request.url?.path == path)
+                precondition(request.value(forHTTPHeaderField: "X-Bitwig-Device-Launcher") == "1")
+                precondition(request.value(forHTTPHeaderField: "X-Bitwig-Device-Launcher-Position") == "End")
+                precondition(ControllerStub.payloads == [Data(payload.utf8)])
+            }
+        }
+
+        ControllerStub.respond("")
+        for query in ["format=clap&device-id=A&wait=1", "format=clap&wait&device-id=A&wait"] {
+            do {
+                _ = try await run(InsertCommand(url: url(query)), library, store)
+                preconditionFailure("invalid wait flag was accepted")
+            } catch {
+                precondition(error.localizedDescription.contains("wait"))
+                precondition(ControllerStub.requests.isEmpty)
+            }
+        }
     }
 
     @MainActor

@@ -40,11 +40,13 @@ private enum ControllerClient {
 enum InsertionClient {
     enum Mode: String {
         case standard = "insert"
+        case verified = "insert-verified"
         case collapsed = "insert-collapsed"
 
         var acceptedPrefix: String {
             switch self {
             case .standard: "accepted result_unverified position="
+            case .verified: "accepted inserted position="
             case .collapsed: "accepted collapsed position="
             }
         }
@@ -148,6 +150,7 @@ struct InsertCommand {
     private enum Modifier: String {
         case collapse
         case hideWindow = "hide-window"
+        case wait
     }
 
     private struct Option {
@@ -276,7 +279,7 @@ struct InsertCommand {
                 throw Self.invalidArgument(item.name, "Invalid URL encoding")
             }
             let start = options.count
-            if let modifier = Modifier(rawValue: name) {
+            if let modifier = Modifier(rawValue: name), modifier != .wait {
                 guard item.value == nil else { throw Self.invalidArgument(name, "A modifier takes no value") }
                 if let previousIDs {
                     guard Self.apply(modifier, to: previousIDs, in: &options) else {
@@ -356,8 +359,15 @@ struct InsertCommand {
         let device = devices[0]
         let card = try library.registeredCard(format: device.format, id: device.id)
         let collapse = allModifiers.contains(.collapse) || device.modifiers.contains(.collapse)
+        let mode: InsertionClient.Mode = if collapse {
+            .collapsed
+        } else if allModifiers.contains(.wait) {
+            .verified
+        } else {
+            .standard
+        }
         let reply = await InsertionClient.insert(card: card, position: position, store: store,
-                                                 mode: collapse ? .collapsed : .standard, baseURL: baseURL)
+                                                 mode: mode, baseURL: baseURL)
         report(card, reply)
         return reply.accepted
     }
@@ -491,7 +501,10 @@ enum LauncherCommand {
     static let scheme = "bitwig-device-launcher"
 
     @MainActor
-    static func run(_ arguments: [String]) async -> Int32 {
+    static func run(
+        _ arguments: [String], store configuredStore: @autoclosure () -> LibraryStore? = LibraryStore.configured,
+        baseURL: URL = ControllerClient.baseURL, activity: ActivityLog = ActivityLog()
+    ) async -> Int32 {
         do {
             if arguments.count == 1, let action = arguments.first, ["show", "toggle"].contains(action) {
                 let url = URL(string: "\(scheme)://\(action)")!
@@ -507,16 +520,16 @@ enum LauncherCommand {
             }
             guard arguments.first == "insert" else { throw usage }
             let command = try InsertCommand(arguments: arguments.dropFirst())
-            guard let store = LibraryStore.configured else {
+            guard let store = configuredStore() else {
                 throw LauncherError("Open Device Launcher and choose the Bitwig My Library folder first.")
             }
-            let accepted = try await command.run(library: store.load(), store: store) { card, reply in
-                _ = report(reply, for: card.title)
+            let accepted = try await command.run(library: store.load(), store: store, baseURL: baseURL) { card, reply in
+                _ = report(reply, for: card.title, activity: activity)
             }
             return accepted ? 0 : 1
         } catch {
             if let command = arguments.first, ["insert", "device"].contains(command) {
-                publish(message: error.localizedDescription, accepted: false)
+                publish(message: error.localizedDescription, accepted: false, activity: activity)
             }
             FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
             return 1
@@ -566,15 +579,15 @@ enum LauncherCommand {
         _ = try await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration)
     }
 
-    private static func report(_ reply: CommandReply, for name: String) -> Int32 {
-        publish(message: "\(name) · \(reply.message)", accepted: reply.accepted)
+    private static func report(_ reply: CommandReply, for name: String, activity: ActivityLog = ActivityLog()) -> Int32 {
+        publish(message: "\(name) · \(reply.message)", accepted: reply.accepted, activity: activity)
         print(reply.message)
         return reply.accepted ? 0 : 1
     }
 
-    private static func publish(message: String, accepted: Bool) {
+    private static func publish(message: String, accepted: Bool, activity: ActivityLog) {
         do {
-            try ActivityLog().append(ActivityEntry(message: message, failed: !accepted))
+            try activity.append(ActivityEntry(message: message, failed: !accepted))
         } catch {
             FileHandle.standardError.write(Data("Activity log: \(error.localizedDescription)\n".utf8))
         }
@@ -583,8 +596,9 @@ enum LauncherCommand {
     private static var usage: LauncherError {
         LauncherError("""
             Usage: DeviceLauncher show | toggle
-                   DeviceLauncher insert [--position <end|right>] [--collapse] [--hide-window] --format <bitwig-native|vst3|clap|vst2|bitwig-preset> --device-id <ID or .bwpreset filename> [<ID> ...] [--collapse-group] [--hide-window]
+                   DeviceLauncher insert [--position <end|right>] [--wait] [--collapse] [--hide-window] --format <bitwig-native|vst3|clap|vst2|bitwig-preset> --device-id <ID or .bwpreset filename> [<ID> ...] [--collapse-group] [--hide-window]
                    Repeat --format before the next IDs to change formats.
+                   Use --wait to require insertion confirmation. Multiple IDs and display options already require it.
                    Place --collapse-group after an ID or ID list to fold that group. --collapse folds all devices.
                    Place --hide-window before the first IDs for all devices, or after an ID or ID list for that group.
                    DeviceLauncher device set --track master --name <display name> [--enabled <on|off>] [--window <show|hide>]
