@@ -34,6 +34,8 @@ public final class VerifiedInsertionTest {
     public static void main(String[] args) throws Exception {
         orderedRight(false);
         orderedRight(true);
+        repeatedCollapsedRight();
+        rightWithStaleCursorPosition();
         orderedEnd();
         collapsedSingle();
         singleInsertionReplies();
@@ -62,6 +64,48 @@ public final class VerifiedInsertionTest {
         check(fixture.names().equals(List.of("X", "Y", "A", "B")), "append in order");
     }
 
+    private static void repeatedCollapsedRight() throws InterruptedException {
+        var fixture = new Fixture();
+        var leftAnchor = new Slot("A");
+        var rightAnchor = new Slot("A");
+        fixture.devices.clear();
+        fixture.devices.addAll(List.of(leftAnchor, new Slot("X"), rightAnchor, new Slot("Y")));
+        fixture.selected = 2;
+        var first = fixture.insertion.insert(step("A", true, false).request(), true, true);
+        fixture.finish(first);
+        check(first.join() == InsertionResult.RIGHT_COLLAPSED, "first right insertion must succeed");
+        check(fixture.names().equals(List.of("A", "X", "A", "A", "Y")), "insert after the right A");
+        var firstAdded = fixture.devices.get(3);
+        check(fixture.devices.get(2) == rightAnchor && !firstAdded.expanded, "keep the selected A and fold the addition");
+
+        fixture.siblingBankExistsAfterDetach = true;
+        fixture.selected = 0;
+        var second = fixture.insertion.insert(step("A", true, false).request(), true, true);
+        fixture.finish(second);
+        check(second.join() == InsertionResult.RIGHT_COLLAPSED, "second right insertion returned " + second.join());
+        check(fixture.names().equals(List.of("A", "A", "X", "A", "A", "Y")), "insert after the left A");
+        check(fixture.devices.get(0) == leftAnchor && fixture.devices.get(3) == rightAnchor
+            && fixture.devices.get(4) == firstAdded && !fixture.devices.get(1).expanded, "preserve both A anchors");
+
+        fixture.selected = 5;
+        var third = fixture.insertion.insert(step("B", true, false).request(), true, true);
+        fixture.finish(third);
+        check(third.join() == InsertionResult.RIGHT_COLLAPSED, "third right insertion returned " + third.join());
+        check(fixture.names().equals(List.of("A", "A", "X", "A", "A", "Y", "B")), "insert a different device after Y");
+    }
+
+    private static void rightWithStaleCursorPosition() throws InterruptedException {
+        var fixture = new Fixture();
+        fixture.selected = 1;
+        fixture.staleCursorPosition = true;
+        var reply = fixture.insertion.insert(step("A", false, false).request(), true, false);
+        fixture.selected = 0;
+        fixture.finish(reply);
+        check(reply.join() == InsertionResult.RIGHT_INSERTED, "right insertion with stale position returned " + reply.join());
+        check(fixture.names().equals(List.of("X", "Y", "A")) && fixture.devices.get(2).expanded,
+            "use the original selection and preserve its new neighbor's display state");
+    }
+
     private static void collapsedSingle() throws InterruptedException {
         var fixture = new Fixture();
         var reply = fixture.insertion.insert(step("A", true, false).request(), false, true);
@@ -75,11 +119,12 @@ public final class VerifiedInsertionTest {
 
     private static void singleInsertionReplies() throws Exception {
         try (var server = new LocalCommandServer(0, request -> InsertionResult.END, (request, collapse) -> {
-            check(collapse, "the collapse route must request folding");
+            check(collapse != request.label().equals("verified"), "only the collapse route must request folding");
             return CompletableFuture.completedFuture(switch (request.label()) {
                 case "missing" -> InsertionResult.INSERTION_UNVERIFIED;
                 case "expanded" -> InsertionResult.COLLAPSE_UNVERIFIED;
                 case "collapsed" -> InsertionResult.END_COLLAPSED;
+                case "verified" -> InsertionResult.END_INSERTED;
                 default -> throw new AssertionError("Unexpected test insertion: " + request.label());
             });
         }, null, null, null, null, Runnable::run)) {
@@ -87,6 +132,7 @@ public final class VerifiedInsertionTest {
             checkReply(post(server.port(), collapseRoute, "missing"), 409, "error insertion_unverified result_unknown");
             checkReply(post(server.port(), collapseRoute, "collapsed"), 202, "accepted collapsed position=End");
             checkReply(post(server.port(), "/insert/clap", "ordinary"), 202, "accepted result_unverified position=End");
+            checkReply(post(server.port(), "/insert-verified/clap", "verified"), 202, "accepted inserted position=End");
             checkReply(post(server.port(), collapseRoute, "expanded"), 409, "error collapse_unverified inserted");
         }
     }
@@ -174,9 +220,11 @@ public final class VerifiedInsertionTest {
         final List<String> requests = new ArrayList<>();
         final ArrayDeque<Runnable> tasks = new ArrayDeque<>();
         int selected;
-        int pinnedPosition;
+        Slot pinnedDevice;
         boolean pinned;
         boolean subscribed;
+        boolean siblingBankExistsAfterDetach;
+        boolean staleCursorPosition;
         boolean windowClosedBeforeB;
         InsertionResult failB;
         final VerifiedInsertion insertion;
@@ -186,11 +234,16 @@ public final class VerifiedInsertionTest {
             var siblings = bank(true);
             var anchor = proxy(PinnableCursorDevice.class, (p, method, args) -> switch (method.getName()) {
                 case "isPinned" -> writable(() -> pinned, value -> pinned = value);
-                case "selectDevice" -> { pinnedPosition = selected; yield null; }
+                case "selectDevice" -> { pinnedDevice = devices.get(selected); yield null; }
                 case "exists" -> value(BooleanValue.class, () -> true);
-                case "position" -> value(IntegerValue.class, () -> pinnedPosition);
+                case "position" -> value(IntegerValue.class, () -> staleCursorPosition ? -1 : devices.indexOf(pinnedDevice));
+                case "createEqualsValue" -> {
+                    int index = ((Device) args[0]).position().get();
+                    yield value(BooleanValue.class,
+                        () -> subscribed && index < devices.size() && devices.get(index) == pinnedDevice);
+                }
                 case "createSiblingsDeviceBank" -> siblings;
-                case "afterDeviceInsertionPoint" -> point(pinnedPosition + 1);
+                case "afterDeviceInsertionPoint" -> point(devices.indexOf(pinnedDevice) + 1);
                 default -> throw new AssertionError(method);
             });
             var track = proxy(CursorTrack.class, (p, method, args) -> switch (method.getName()) {
@@ -202,7 +255,7 @@ public final class VerifiedInsertionTest {
                 default -> throw new AssertionError(method);
             });
             var selection = proxy(PinnableCursorDevice.class, (p, method, args) -> switch (method.getName()) {
-                case "position" -> value(IntegerValue.class, () -> selected);
+                case "position" -> value(IntegerValue.class, () -> staleCursorPosition ? -1 : selected);
                 default -> throw new AssertionError(method);
             });
             var host = proxy(ControllerHost.class, (p, method, args) -> {
@@ -229,9 +282,9 @@ public final class VerifiedInsertionTest {
             return proxy(DeviceBank.class, (p, method, args) -> switch (method.getName()) {
                 case "setSkipDisabledItems" -> null;
                 case "getSizeOfBank" -> VerifiedInsertion.BANK_SIZE;
-                case "itemCount" -> value(IntegerValue.class, devices::size);
-                case "getItemAt" -> device((int) args[0]);
-                case "exists" -> value(BooleanValue.class, () -> !siblingBank || subscribed);
+                case "itemCount" -> value(IntegerValue.class, () -> siblingBank && !subscribed ? 0 : devices.size());
+                case "getItemAt" -> device((int) args[0], siblingBank);
+                case "exists" -> value(BooleanValue.class, () -> !siblingBank || subscribed || siblingBankExistsAfterDetach);
                 case "isSubscribed" -> subscribed;
                 case "subscribe" -> { subscribed = true; yield null; }
                 case "unsubscribe" -> { subscribed = false; yield null; }
@@ -239,9 +292,9 @@ public final class VerifiedInsertionTest {
             });
         }
 
-        private Device device(int index) {
+        private Device device(int index, boolean siblingBank) {
             return proxy(Device.class, (p, method, args) -> switch (method.getName()) {
-                case "exists" -> value(BooleanValue.class, () -> index < devices.size());
+                case "exists" -> value(BooleanValue.class, () -> (!siblingBank || subscribed) && index < devices.size());
                 case "position" -> value(IntegerValue.class, () -> index);
                 case "name" -> value(StringValue.class, () -> devices.get(index).name);
                 case "deviceType" -> value(EnumValue.class, () -> "CLAP");

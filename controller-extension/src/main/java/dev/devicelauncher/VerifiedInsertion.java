@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
+import com.bitwig.extension.controller.api.BooleanValue;
 import com.bitwig.extension.controller.api.ControllerHost;
 import com.bitwig.extension.controller.api.CursorDeviceFollowMode;
 import com.bitwig.extension.controller.api.CursorTrack;
@@ -38,7 +39,6 @@ final class VerifiedInsertion {
         final DeviceBank bank;
         final CompletableFuture<List<InsertionResult>> reply = new CompletableFuture<>();
         final List<InsertionResult> results = new ArrayList<>();
-        final int anchorPosition;
         Phase phase = Phase.TARGET;
         long deadline = System.nanoTime() + TIMEOUT_NANOS;
         long observeWindowsUntil;
@@ -47,12 +47,11 @@ final class VerifiedInsertion {
         int firstIndex;
         List<DeviceState> chain;
 
-        Operation(List<Step> steps, String trackId, boolean right, DeviceBank bank, int anchorPosition) {
+        Operation(List<Step> steps, String trackId, boolean right, DeviceBank bank) {
             this.steps = steps;
             this.trackId = trackId;
             this.right = right;
             this.bank = bank;
-            this.anchorPosition = anchorPosition;
         }
 
         int index() {
@@ -79,6 +78,8 @@ final class VerifiedInsertion {
     private final PinnableCursorDevice anchor;
     private final DeviceBank trackDevices;
     private final DeviceBank siblings;
+    private final BooleanValue firstSiblingExists;
+    private final List<BooleanValue> anchorAtSiblingPosition;
     private Operation pending;
 
     VerifiedInsertion(ControllerHost host, CursorTrack track, PinnableCursorDevice selection) {
@@ -91,14 +92,18 @@ final class VerifiedInsertion {
         anchor.isPinned().markInterested();
         anchor.isPinned().set(false);
         anchor.exists().markInterested();
-        anchor.position().markInterested();
-        selection.position().markInterested();
         // Keep the selected track's list available, including when its device chain is empty.
         trackDevices = track.createDeviceBank(BANK_SIZE);
         siblings = anchor.createSiblingsDeviceBank(BANK_SIZE);
         observeForVerification(trackDevices);
         observeForVerification(siblings);
-        siblings.exists().markInterested();
+        firstSiblingExists = siblings.getItemAt(0).exists();
+        anchorAtSiblingPosition = new ArrayList<>(siblings.getSizeOfBank());
+        for (int index = 0; index < siblings.getSizeOfBank(); index++) {
+            var matchesAnchor = anchor.createEqualsValue(siblings.getItemAt(index));
+            matchesAnchor.markInterested();
+            anchorAtSiblingPosition.add(matchesAnchor);
+        }
         if (siblings.isSubscribed()) {
             siblings.unsubscribe();
         }
@@ -117,8 +122,7 @@ final class VerifiedInsertion {
         if (trackId.isBlank()) {
             return CompletableFuture.completedFuture(List.of(InsertionResult.TARGET_UNAVAILABLE));
         }
-        var operation = new Operation(steps, trackId, right, right ? siblings : trackDevices,
-            right ? selection.position().get() : -1);
+        var operation = new Operation(steps, trackId, right, right ? siblings : trackDevices);
         pending = operation;
         progress(operation);
         return operation.reply;
@@ -160,29 +164,31 @@ final class VerifiedInsertion {
 
     private boolean sameAnchor(Operation operation) {
         return !operation.right || (anchor.exists().get() && anchor.isPinned().get()
-            && anchor.position().get() == operation.anchorPosition && operation.bank.exists().get());
+            && firstSiblingExists.get() && anchorAtSiblingPosition.get(operation.firstIndex - 1).get());
     }
 
     private void prepareAndInsert(Operation operation) {
         if (operation.right) {
-            if (!operation.pinRequested && !anchor.isPinned().get()) {
-                operation.pinRequested = true;
-                anchor.selectDevice(selection);
-                anchor.isPinned().set(true);
+            if (!operation.pinRequested) {
+                if (!anchor.isPinned().get()) {
+                    operation.pinRequested = true;
+                    anchor.selectDevice(selection);
+                    anchor.isPinned().set(true);
+                }
                 return;
             }
-            if (!anchor.exists().get() || !anchor.isPinned().get() || anchor.position().get() != operation.anchorPosition) {
+            if (!anchor.exists().get() || !anchor.isPinned().get()) {
                 return;
             }
-            // Wait for the previous sibling list to detach from the old anchor.
+            // The bank can still exist after its previous device entries have detached.
             if (!operation.subscribed) {
-                if (!operation.bank.exists().get()) {
+                if (!firstSiblingExists.get()) {
                     operation.subscribed = true;
                     operation.bank.subscribe();
                 }
                 return;
             }
-            if (!operation.bank.exists().get()) {
+            if (!firstSiblingExists.get()) {
                 return;
             }
         }
@@ -194,14 +200,23 @@ final class VerifiedInsertion {
         if (before == null) {
             return;
         }
-        int index = operation.right ? operation.anchorPosition + 1 : before.size();
-        if (operation.right && (index <= 0 || index > before.size())) {
+        int index = operation.right ? insertionIndexAfterAnchor(before.size()) : before.size();
+        if (index < 0) {
             return;
         }
 
         operation.firstIndex = index;
         operation.chain = before;
         insertNext(operation);
+    }
+
+    private int insertionIndexAfterAnchor(int count) {
+        for (int index = 0; index < count; index++) {
+            if (anchorAtSiblingPosition.get(index).get()) {
+                return index + 1;
+            }
+        }
+        return -1;
     }
 
     private void insertNext(Operation operation) {
