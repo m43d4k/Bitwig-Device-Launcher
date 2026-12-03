@@ -1,5 +1,8 @@
 package dev.devicelauncher;
 
+import static dev.devicelauncher.DeviceBankSnapshot.observe;
+import static dev.devicelauncher.DeviceBankSnapshot.snapshot;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -19,6 +22,8 @@ import com.bitwig.extension.controller.api.PinnableCursorDevice;
 import com.bitwig.extension.controller.api.SpecificDevice;
 import com.bitwig.extension.controller.api.Subscribable;
 import com.bitwig.extension.controller.api.Value;
+
+import dev.devicelauncher.DeviceBankSnapshot.DeviceState;
 
 final class ChainControl {
     private static final UUID CHAIN_ID = UUID.fromString("c86d21fb-d544-4daf-a1bf-57de22aa320c");
@@ -93,8 +98,6 @@ final class ChainControl {
             return deadline;
         }
     }
-
-    private record DeviceState(String name, String type, boolean plugin) {}
 
     private final ControllerHost host;
     private final CursorTrack track;
@@ -490,19 +493,6 @@ final class ChainControl {
         groupingSubscriptions.add(subscription);
     }
 
-    private static void observe(DeviceBank bank) {
-        bank.setSkipDisabledItems(false);
-        bank.itemCount().markInterested();
-        for (int index = 0; index < bank.getSizeOfBank(); index++) {
-            Device device = bank.getItemAt(index);
-            device.exists().markInterested();
-            device.position().markInterested();
-            device.name().markInterested();
-            device.deviceType().markInterested();
-            device.isPlugin().markInterested();
-        }
-    }
-
     private static List<BooleanValue> observeIdentity(Device cursor, DeviceBank bank, Consumer<Value<?>> observeValue) {
         var values = new ArrayList<BooleanValue>(bank.getSizeOfBank());
         for (int index = 0; index < bank.getSizeOfBank(); index++) {
@@ -520,21 +510,5 @@ final class ChainControl {
             }
         }
         return -1;
-    }
-
-    private static List<DeviceState> snapshot(DeviceBank bank) {
-        int count = bank.itemCount().get();
-        if (count < 0 || count > bank.getSizeOfBank()) {
-            return null;
-        }
-        var devices = new ArrayList<DeviceState>(count);
-        for (int index = 0; index < count; index++) {
-            Device device = bank.getItemAt(index);
-            if (!device.exists().get() || device.position().get() != index) {
-                return null;
-            }
-            devices.add(new DeviceState(device.name().get(), device.deviceType().get(), device.isPlugin().get()));
-        }
-        return devices;
     }
 }

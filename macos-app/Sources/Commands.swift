@@ -37,8 +37,8 @@ private enum ControllerClient {
 
 enum InsertionClient {
     static func insert(
-        card: DeviceCard, position: InsertPosition, store: LibraryStore,
-        baseURL: URL = ControllerClient.baseURL.appendingPathComponent("insert", isDirectory: true)
+        card: DeviceCard, position: InsertPosition, store: LibraryStore, collapse: Bool = false,
+        baseURL: URL = ControllerClient.baseURL
     ) async -> CommandReply {
         do {
             let id = try card.format.canonicalID(card.insertionID)
@@ -48,11 +48,14 @@ enum InsertionClient {
             } else {
                 payload = id
             }
+            let route = collapse ? "insert-collapsed" : "insert"
             let response = try await ControllerClient.post(
-                to: baseURL.appendingPathComponent(card.format.rawValue), body: payload,
+                to: baseURL.appendingPathComponent(route, isDirectory: true).appendingPathComponent(card.format.rawValue),
+                body: payload,
                 headers: ["X-Bitwig-Device-Launcher-Position": position.rawValue]
             )
-            return response.reply { $0.hasPrefix("accepted result_unverified position=") }
+            let prefix = collapse ? "accepted collapsed position=" : "accepted result_unverified position="
+            return response.reply { $0.hasPrefix(prefix) }
         } catch {
             return CommandReply(message: error.localizedDescription, accepted: false)
         }
@@ -60,13 +63,69 @@ enum InsertionClient {
 }
 
 struct InsertCommand {
-    let format: DeviceFormat
-    let id: String
+    private let devices: [(format: DeviceFormat, id: String)]
+    private let position: InsertPosition?
+    private let collapse: Bool
 
-    init?(format: String, id: String) {
-        guard let format = DeviceFormat(rawValue: format), format != .unassigned else { return nil }
-        self.format = format
-        self.id = id
+    private init?(options: [(String, String?)]) {
+        var devices: [(format: DeviceFormat, id: String)] = []
+        var format: DeviceFormat?
+        var ids: [String] = []
+        var position: InsertPosition?
+        var collapse = false
+        for (option, value) in options {
+            if option == "collapse" {
+                guard !collapse, value == nil else { return nil }
+                collapse = true
+                continue
+            }
+            guard let value else { return nil }
+            switch option {
+            case "format":
+                guard let next = DeviceFormat(rawValue: value), next != .unassigned else { return nil }
+                if let format {
+                    guard !ids.isEmpty else { return nil }
+                    devices.append(contentsOf: ids.map { (format, $0) })
+                    ids.removeAll()
+                }
+                format = next
+            case "device-id":
+                ids.append(value)
+            case "position":
+                guard position == nil, let next = InsertPosition(rawValue: value.capitalized) else { return nil }
+                position = next
+            default:
+                return nil
+            }
+        }
+        guard let format, !ids.isEmpty else { return nil }
+        devices.append(contentsOf: ids.map { (format, $0) })
+        self.devices = devices
+        self.position = position
+        self.collapse = collapse
+    }
+
+    init?(arguments: ArraySlice<String>) {
+        var remaining = arguments
+        var options: [(String, String?)] = []
+        while let flag = remaining.popFirst() {
+            guard flag.hasPrefix("--") else { return nil }
+            let option = String(flag.dropFirst(2))
+            if option == "collapse" {
+                options.append((option, nil))
+                continue
+            }
+            guard let value = remaining.popFirst(),
+                  !["--format", "--device-id", "--position", "--collapse"].contains(value) else { return nil }
+            options.append((option, value))
+            if option == "device-id" {
+                while let id = remaining.first, !id.hasPrefix("--") {
+                    options.append((option, id))
+                    remaining.removeFirst()
+                }
+            }
+        }
+        self.init(options: options)
     }
 
     init?(url: URL) {
@@ -74,10 +133,38 @@ struct InsertCommand {
               components.scheme == LauncherCommand.scheme, components.host == "insert",
               components.percentEncodedPath.isEmpty, components.fragment == nil,
               components.user == nil, components.password == nil, components.port == nil,
-              let items = components.queryItems, items.count == 2,
-              let format = items.first(where: { $0.name == "format" })?.value,
-              let id = items.first(where: { $0.name == "device-id" })?.value else { return nil }
-        self.init(format: format, id: id)
+              let items = components.percentEncodedQueryItems else { return nil }
+        var options: [(String, String?)] = []
+        for item in items {
+            guard let name = item.name.removingPercentEncoding else { return nil }
+            guard name == "device-ids" else {
+                let value = item.value?.removingPercentEncoding
+                guard item.value == nil || value != nil else { return nil }
+                options.append((name, value))
+                continue
+            }
+            guard let value = item.value else { return nil }
+            // Split before decoding so %2C can be part of an individual ID.
+            for part in value.split(separator: ",", omittingEmptySubsequences: false) {
+                guard let id = String(part).removingPercentEncoding, !id.isEmpty else { return nil }
+                options.append(("device-id", id))
+            }
+        }
+        self.init(options: options)
+    }
+
+    @MainActor
+    func run(
+        library: LauncherLibrary, store: LibraryStore, report: (DeviceCard, CommandReply) -> Void
+    ) async throws -> Bool {
+        let position = position ?? library.position
+        for (format, id) in devices {
+            let card = try library.registeredCard(format: format, id: id)
+            let reply = await InsertionClient.insert(card: card, position: position, store: store, collapse: collapse)
+            report(card, reply)
+            guard reply.accepted else { return false }
+        }
+        return true
     }
 }
 
@@ -223,21 +310,15 @@ enum LauncherCommand {
             if arguments.first == "device" {
                 return try await runDeviceCommand(arguments.dropFirst())
             }
-            guard arguments.count == 5, arguments[0] == "insert" else { throw usage }
-            let options = [arguments[1], arguments[3]]
-            guard Set(options) == Set(["--format", "--device-id"]) else { throw usage }
-            let formatValue = arguments[options[0] == "--format" ? 2 : 4]
-            let id = arguments[options[0] == "--device-id" ? 2 : 4]
-            guard let command = InsertCommand(format: formatValue, id: id) else { throw usage }
+            guard arguments.first == "insert",
+                  let command = InsertCommand(arguments: arguments.dropFirst()) else { throw usage }
             guard let store = LibraryStore.configured else {
                 throw LauncherError("Open Device Launcher and choose the Bitwig My Library folder first.")
             }
-            let library = try store.load()
-            let card = try library.registeredCard(format: command.format, id: command.id)
-            let reply = await InsertionClient.insert(
-                card: card, position: library.position, store: store
-            )
-            return report(reply, for: card.title)
+            let accepted = try await command.run(library: store.load(), store: store) { card, reply in
+                _ = report(reply, for: card.title)
+            }
+            return accepted ? 0 : 1
         } catch {
             if let command = arguments.first, ["insert", "device"].contains(command) {
                 publish(message: error.localizedDescription, accepted: false)
@@ -306,7 +387,9 @@ enum LauncherCommand {
 
     private static var usage: LauncherError {
         LauncherError("""
-            Usage: DeviceLauncher show | toggle | insert --format <bitwig-native|vst3|clap|vst2|bitwig-preset> --device-id <ID or .bwpreset filename>
+            Usage: DeviceLauncher show | toggle
+                   DeviceLauncher insert [--position <end|right>] [--collapse] --format <bitwig-native|vst3|clap|vst2|bitwig-preset> --device-id <ID or .bwpreset filename> [<ID> ...]
+                   Repeat --format before the next IDs to change formats.
                    DeviceLauncher device set --track master --name <display name> [--enabled <on|off>] [--window <show|hide>]
                    Specify at least one of --enabled or --window.
                    DeviceLauncher device toggle --track master --name <display name>

@@ -93,18 +93,24 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
             else { showLauncher() }
         case "insert":
             guard let command = InsertCommand(url: url) else {
-                log("Invalid insert URL. Specify format and device-id.", failed: true)
+                log("Invalid insert URL. Specify format and device-id or device-ids. "
+                    + "Optional parameters are position=end or right and collapse with no value.",
+                    failed: true)
                 return
             }
-            guard store != nil else {
+            guard let store else {
                 log("Open Device Launcher and choose the Bitwig My Library folder first.", failed: true)
                 return
             }
-            do {
-                let card = try library.registeredCard(format: command.format, id: command.id)
-                insert(card, dismissingLauncher: false)
-            } catch {
-                log(error.localizedDescription, failed: true)
+            let library = library
+            Task {
+                do {
+                    _ = try await command.run(library: library, store: store) { card, reply in
+                        log("\(card.title) · \(reply.message)", failed: !reply.accepted)
+                    }
+                } catch {
+                    log(error.localizedDescription, failed: true)
+                }
             }
         case "device":
             if let command = ChainCommand(url: url) {
@@ -246,10 +252,10 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         }
     }
 
-    private func insert(_ card: DeviceCard, dismissingLauncher: Bool = true) {
+    private func insert(_ card: DeviceCard) {
         guard let store else { return }
         let position = library.position
-        if dismissingLauncher { dismissLauncher() }
+        dismissLauncher()
         Task {
             let reply = await InsertionClient.insert(card: card, position: position, store: store)
             log("\(card.title) · \(reply.message)", failed: !reply.accepted)

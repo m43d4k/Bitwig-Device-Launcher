@@ -23,6 +23,7 @@ import dev.devicelauncher.InsertionTestExtension.InsertionResult;
 final class LocalCommandServer implements AutoCloseable {
     static final int PORT = 43187;
     private static final String INSERT_PATH = "/insert/";
+    private static final String INSERT_COLLAPSED_PATH = "/insert-collapsed/";
     private static final String SET_MASTER_PATH = "/device/set/master";
     private static final String TOGGLE_MASTER_PATH = "/device/toggle/master";
     private static final String CHAIN_PATH = "/device/chain";
@@ -59,6 +60,7 @@ final class LocalCommandServer implements AutoCloseable {
     private final HttpServer server;
     private final ArrayBlockingQueue<FutureTask<CompletableFuture<Reply>>> pending = new ArrayBlockingQueue<>(1);
     private final Function<DeviceInsertion, InsertionResult> insert;
+    private final Function<DeviceInsertion, CompletableFuture<InsertionResult>> insertCollapsed;
     private final Function<DeviceSet, CompletableFuture<MasterDeviceControl.Result>> set;
     private final Function<String, CompletableFuture<MasterDeviceControl.Result>> toggle;
     private final ChainControl chain;
@@ -67,17 +69,20 @@ final class LocalCommandServer implements AutoCloseable {
 
     LocalCommandServer(
         int port, Function<DeviceInsertion, InsertionResult> insert,
+        Function<DeviceInsertion, CompletableFuture<InsertionResult>> insertCollapsed,
         Function<DeviceSet, CompletableFuture<MasterDeviceControl.Result>> set,
         Function<String, CompletableFuture<MasterDeviceControl.Result>> toggle,
         ChainControl chain, Consumer<Runnable> scheduleOnController
     ) throws IOException {
         this.insert = insert;
+        this.insertCollapsed = insertCollapsed;
         this.set = set;
         this.toggle = toggle;
         this.chain = chain;
         this.scheduleOnController = scheduleOnController;
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 1);
         server.createContext(INSERT_PATH, this::handleCommand);
+        server.createContext(INSERT_COLLAPSED_PATH, this::handleCommand);
         server.createContext(SET_MASTER_PATH, this::handleCommand);
         server.createContext(TOGGLE_MASTER_PATH, this::handleCommand);
         server.createContext(CHAIN_PATH, this::handleCommand);
@@ -119,9 +124,15 @@ final class LocalCommandServer implements AutoCloseable {
     private Route routeFor(String path) {
         if (path.startsWith(INSERT_PATH)) {
             return Route.immediate(exchange -> {
-                DeviceInsertion command = readInsertion(exchange);
+                DeviceInsertion command = readInsertion(exchange, INSERT_PATH);
                 return () -> CompletableFuture.completedFuture(insertionReply(insert.apply(command)));
             }, "error insertion_request_failed");
+        }
+        if (path.startsWith(INSERT_COLLAPSED_PATH)) {
+            return new Route(exchange -> {
+                DeviceInsertion command = readInsertion(exchange, INSERT_COLLAPSED_PATH);
+                return () -> insertCollapsed.apply(command).thenApply(LocalCommandServer::insertionReply);
+            }, 1_000, 3_500, "error collapsed_insertion_failed result_unknown");
         }
         return switch (path) {
             case CHAIN_PATH -> chainRoute(ChainControl.Command.ADVANCE);
@@ -201,8 +212,15 @@ final class LocalCommandServer implements AutoCloseable {
         return switch (result) {
             case RIGHT -> new Reply(202, "accepted result_unverified position=Right");
             case END -> new Reply(202, "accepted result_unverified position=End");
+            case RIGHT_COLLAPSED -> new Reply(202, "accepted collapsed position=Right");
+            case END_COLLAPSED -> new Reply(202, "accepted collapsed position=End");
             case NO_TRACK -> new Reply(409, "error no_selected_track");
             case PINNED -> new Reply(409, "error cursor_pinned");
+            case TARGET_UNAVAILABLE -> new Reply(409, "error collapse_target_unavailable");
+            case CHAIN_TOO_LARGE -> new Reply(409, "error collapse_chain_too_large");
+            case INSERTION_UNVERIFIED -> new Reply(409, "error insertion_unverified result_unknown");
+            case COLLAPSE_UNVERIFIED -> new Reply(409, "error collapse_unverified result_unknown");
+            case BUSY -> new Reply(503, "error controller_busy");
         };
     }
 
@@ -217,8 +235,8 @@ final class LocalCommandServer implements AutoCloseable {
         };
     }
 
-    private static DeviceInsertion readInsertion(HttpExchange exchange) throws IOException {
-        String format = exchange.getRequestURI().getRawPath().substring(INSERT_PATH.length());
+    private static DeviceInsertion readInsertion(HttpExchange exchange, String prefix) throws IOException {
+        String format = exchange.getRequestURI().getRawPath().substring(prefix.length());
         String position = exchange.getRequestHeaders().getFirst(POSITION_HEADER);
         if (DeviceInsertion.isNativeId(format)) {
             return DeviceInsertion.parse("bitwig-native", format, position);

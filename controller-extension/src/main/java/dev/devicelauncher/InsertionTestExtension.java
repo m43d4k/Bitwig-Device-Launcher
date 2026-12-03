@@ -2,6 +2,7 @@ package dev.devicelauncher;
 
 import java.io.IOException;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 import com.bitwig.extension.controller.ControllerExtension;
 import com.bitwig.extension.controller.api.ControllerHost;
@@ -20,12 +21,14 @@ public final class InsertionTestExtension extends ControllerExtension {
     private static final String RIGHT = "Right";
 
     enum InsertionResult {
-        RIGHT, END, NO_TRACK, PINNED
+        RIGHT, END, RIGHT_COLLAPSED, END_COLLAPSED, NO_TRACK, PINNED,
+        TARGET_UNAVAILABLE, CHAIN_TOO_LARGE, INSERTION_UNVERIFIED, COLLAPSE_UNVERIFIED, BUSY
     }
 
     private LocalCommandServer server;
     private ChainControl chain;
     private MasterDeviceControl masterDevices;
+    private CollapsedInsertion collapsedInsertion;
 
     InsertionTestExtension(InsertionTestDefinition definition, ControllerHost host) {
         super(definition, host);
@@ -53,9 +56,11 @@ public final class InsertionTestExtension extends ControllerExtension {
 
         masterDevices = new MasterDeviceControl(host, host.createMasterTrack(0));
         chain = new ChainControl(host, track, device);
+        collapsedInsertion = new CollapsedInsertion(host, track, device);
         try {
             server = new LocalCommandServer(LocalCommandServer.PORT,
                 request -> insertDevice(request, track, device, position.get()),
+                request -> insertCollapsedDevice(request, track, device, position.get()),
                 masterDevices::set, masterDevices::toggle, chain, task -> host.scheduleTask(task, 0));
             host.println("External commands listening on 127.0.0.1:" + server.port());
         } catch (IOException e) {
@@ -66,31 +71,47 @@ public final class InsertionTestExtension extends ControllerExtension {
     private InsertionResult insertDevice(
         DeviceInsertion request, CursorTrack track, PinnableCursorDevice device, String defaultPosition
     ) {
-        if (!track.exists().get()) {
-            report("Skipped: no selected track");
-            return InsertionResult.NO_TRACK;
-        }
-
         String position = request.position() == null ? defaultPosition : request.position();
-        boolean right = RIGHT.equals(position);
-        if (track.isPinned().get() || (right && device.isPinned().get())) {
-            report("Skipped: unpin the track or device cursor");
-            return InsertionResult.PINNED;
+        InsertionResult destination = destination(track, device, position);
+        if (destination != InsertionResult.RIGHT && destination != InsertionResult.END) {
+            report(destination == InsertionResult.NO_TRACK ? "Skipped: no selected track"
+                : "Skipped: unpin the track or device cursor");
+            return destination;
         }
 
         boolean deviceSelected = device.exists().get();
         String trackName = track.name().get();
         String selection = deviceSelected ? device.name().get() : "(no device)";
-        boolean insertAfterDevice = right && deviceSelected;
-        InsertionPoint target = insertAfterDevice
+        InsertionPoint target = destination == InsertionResult.RIGHT
             ? device.afterDeviceInsertionPoint()
             : track.endOfDeviceChainInsertionPoint();
         request.insert().accept(target);
 
-        String destination = insertAfterDevice ? RIGHT : END;
         report("%s requested [%s -> %s] | track: %s | device: %s | result unverified"
-            .formatted(request.label(), position, destination, trackName, selection));
-        return insertAfterDevice ? InsertionResult.RIGHT : InsertionResult.END;
+            .formatted(request.label(), position, destination == InsertionResult.RIGHT ? RIGHT : END, trackName, selection));
+        return destination;
+    }
+
+    private CompletableFuture<InsertionResult> insertCollapsedDevice(
+        DeviceInsertion request, CursorTrack track, PinnableCursorDevice device, String defaultPosition
+    ) {
+        String position = request.position() == null ? defaultPosition : request.position();
+        InsertionResult destination = destination(track, device, position);
+        return switch (destination) {
+            case RIGHT, END -> collapsedInsertion.insert(request, destination == InsertionResult.RIGHT);
+            default -> CompletableFuture.completedFuture(destination);
+        };
+    }
+
+    private static InsertionResult destination(CursorTrack track, PinnableCursorDevice device, String position) {
+        if (!track.exists().get()) {
+            return InsertionResult.NO_TRACK;
+        }
+        boolean right = RIGHT.equals(position);
+        if (track.isPinned().get() || (right && device.isPinned().get())) {
+            return InsertionResult.PINNED;
+        }
+        return right && device.exists().get() ? InsertionResult.RIGHT : InsertionResult.END;
     }
 
     private void report(String message) {
@@ -110,6 +131,10 @@ public final class InsertionTestExtension extends ControllerExtension {
         if (masterDevices != null) {
             masterDevices.stop();
             masterDevices = null;
+        }
+        if (collapsedInsertion != null) {
+            collapsedInsertion.stop();
+            collapsedInsertion = null;
         }
     }
 

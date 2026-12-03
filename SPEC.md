@@ -76,7 +76,7 @@ URLで実行した挿入・プラグイン操作・Chainの結果は、メニュ
 
 ### 登録済みデバイスの直接挿入
 
-直接挿入では、登録済みのデバイス形式とデバイスIDの組み合わせを指定する。
+直接挿入では、登録済みのデバイス形式とデバイスIDの組み合わせを1件以上指定する。
 たとえば、VST3デバイスは `insert --format vst3 --device-id <ID>` で指定する。
 登録済みのプリセットは `insert --format bitwig-preset --device-id <ファイル名.bwpreset>` で指定する。
 
@@ -94,12 +94,16 @@ macOSのURLスキームでは `insert?format=…&device-id=…` で同じ項目�
 open -g 'bitwig-device-launcher://insert?format=bitwig-preset&device-id=Warm%20Pad.bwpreset'
 ```
 
-同じ組み合わせが複数のカードに登録されていても、指定されたデバイスを1回挿入する。
+同じ形式で複数挿入する場合は、CLIで `--device-id ID_A ID_B ID_C`、URLで `device-ids=ID_A,ID_B,ID_C` のようにIDを並べる。IDそのものに含まれるカンマは `%2C` にする。CLIの `--device-id` やURLの `device-id` をIDごとに繰り返す書き方も使える。途中で形式を変える場合は、次のIDの前で `--format` または `format` を再指定する。
+同じ組み合わせが複数のカードに登録されていても、IDの指定1回につき1件の挿入を要求する。
 直接挿入時はランチャーを表示しない。
 
-カード選択と外部コマンドで、挿入処理とエディターで選択した挿入位置の設定を共通に使う。
+外部コマンドでは、CLIの `--position end` / `--position right` またはURLの `position=end` / `position=right` で、その呼び出しに含まれる全IDの挿入位置を指定できる。省略時はエディターの挿入位置を使う。
 
-Controller Extensionが挿入を要求できた場合は、要求が受理されたこと、使用した挿入位置、Bitwig側での挿入結果が未確認であることを返す。
+CLIの `--collapse` またはURLの `collapse` を値なしで指定すると、その呼び出しで挿入した各デバイスをデバイスパネル内で折りたたむ。省略時はBitwigの通常の表示状態を使う。値付きの指定はエラーとする。
+
+挿入要求はIDの指定順に送り、1件ごとに応答を待つ。エラーが出た時点で後続の要求を止める。CLIは各応答を出力し、全件が成功した場合は終了コード `0` を返す。
+通常の挿入で成功が示すのは要求の受理まで。折りたたみ指定時は、Controller Extensionが挿入前後のデバイス列から追加位置を確認し、そのデバイスの折りたたみ状態を読み戻せた場合に成功を返す。`Right` は各要求の時点で選択中のデバイスを基準にする。
 
 ### 挿入済みプラグインの操作
 
