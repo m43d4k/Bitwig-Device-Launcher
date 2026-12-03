@@ -74,10 +74,15 @@ final class VerifiedInsertion {
         anchor.position().markInterested();
         anchorIsSelection = anchor.createEqualsValue(selection);
         anchorIsSelection.markInterested();
+        // Keep the selected track's list available, including when its device chain is empty.
         trackDevices = track.createDeviceBank(BANK_SIZE);
         siblings = anchor.createSiblingsDeviceBank(BANK_SIZE);
-        observeWhileInserting(trackDevices);
-        observeWhileInserting(siblings);
+        observeForVerification(trackDevices);
+        observeForVerification(siblings);
+        siblings.exists().markInterested();
+        if (siblings.isSubscribed()) {
+            siblings.unsubscribe();
+        }
     }
 
     CompletableFuture<InsertionResult> insert(DeviceInsertion request, boolean right, boolean collapse) {
@@ -133,17 +138,17 @@ final class VerifiedInsertion {
             if (!anchor.exists().get() || !anchor.isPinned().get() || !anchorIsSelection.get()) {
                 return;
             }
-        }
-        if (!operation.subscribed) {
-            // Wait for the previous attachment to clear before asking for a new snapshot.
-            if (!operation.bank.exists().get()) {
-                operation.subscribed = true;
-                operation.bank.subscribe();
+            // Wait for the previous sibling list to detach from the old anchor.
+            if (!operation.subscribed) {
+                if (!operation.bank.exists().get()) {
+                    operation.subscribed = true;
+                    operation.bank.subscribe();
+                }
+                return;
             }
-            return;
-        }
-        if (!operation.bank.exists().get()) {
-            return;
+            if (!operation.bank.exists().get()) {
+                return;
+            }
         }
         if (operation.bank.itemCount().get() >= operation.bank.getSizeOfBank()) {
             complete(operation, InsertionResult.CHAIN_TOO_LARGE);
@@ -164,7 +169,7 @@ final class VerifiedInsertion {
     }
 
     private void verifyInsertion(Operation operation) {
-        if (!operation.bank.exists().get()) {
+        if (operation.right && !operation.bank.exists().get()) {
             return;
         }
         List<DeviceState> devices = snapshot(operation.bank);
@@ -211,14 +216,10 @@ final class VerifiedInsertion {
         }
     }
 
-    private static void observeWhileInserting(DeviceBank bank) {
+    private static void observeForVerification(DeviceBank bank) {
         observe(bank);
-        bank.exists().markInterested();
         for (int index = 0; index < bank.getSizeOfBank(); index++) {
             bank.getItemAt(index).isExpanded().markInterested();
-        }
-        if (bank.isSubscribed()) {
-            bank.unsubscribe();
         }
     }
 }
