@@ -101,7 +101,9 @@ open -g 'bitwig-device-launcher://insert?format=bitwig-preset&device-id=Warm%20P
 
 外部コマンドでは、CLIの `--position end` / `--position right` またはURLの `position=end` / `position=right` で、その呼び出しに含まれる全IDの挿入位置を指定できる。省略時はエディターの挿入位置を使う。
 
-URLの `collapse` は、同じ `format` 内で直前に指定した `device-id` 1件、または `device-ids` のリスト全体をデバイスパネル内で折りたたむ。別のIDやリストにも適用する場合は、それぞれに `collapse` を付ける。`position` は呼び出し全体に適用され、折りたたみ対象の指定には影響しない。CLIの `--collapse` は呼び出し全体に適用される。値付きの指定はエラーとする。
+URLの `collapse` は、同じ `format` 内で直前に指定した `device-id` 1件、または `device-ids` のリスト全体をデバイスパネル内で折りたたむ。別のIDやリストにも適用する場合は、それぞれに `collapse` を付ける。`position` は呼び出し全体に適用され、折りたたみ対象の指定には影響しない。
+
+CLIの `--collapse` は指定位置にかかわらず呼び出し全体に適用する。`--collapse-group` は、同じ `--format` 内で直前の `--device-id` に指定した1件またはリスト全体に適用する。その形式内に先行するIDがなければ引数エラーとする。両方を指定した場合は全件を折りたたむ。`--collapse-group` と `--hide-window` はどちらの順序でも同じIDグループに適用できる。各フラグに値は指定できない。`--device-id` の必須値の位置にある `--collapse-group` はIDとして扱う。
 
 複数挿入と `hide-window` 付きの単体挿入は一括挿入経路を使う。全件の引数、デバイスの登録情報、プリセットの解決結果を挿入前に検証する。事前検証エラー時の挿入確認済み件数は0件とする。
 

@@ -177,7 +177,13 @@ open -g 'bitwig-device-launcher://insert?'\
 'position=end'
 ```
 
-`collapse` を省略したデバイスはBitwigの通常の表示状態で挿入される。
+CLIでは、対象の `--device-id` またはIDリストの後ろに `--collapse-group` を付ける。次の例では `ID_A` と `ID_B` を折りたたむ。
+
+```bash
+DeviceLauncher insert --format vst3 --device-id ID_A ID_B --collapse-group --device-id ID_C
+```
+
+`--collapse` は呼び出し全体に適用する。`--collapse-group` と併用した場合も全件を折りたたむ。同じグループに `--hide-window` も付ける場合は、どちらを先に書いても両方が適用される。折りたたみを指定していないデバイスはBitwigの通常の表示状態で挿入される。
 
 ### 挿入後にプラグインウィンドウを閉じる
 
@@ -241,7 +247,7 @@ CLAPは `clap:com.u-he.Hive:2.1.2` のようなコピーした文字列、また
 
 ### CLI
 
-アプリに含まれる実行ファイル `DeviceLauncher` からも操作できる。CLIの `--collapse` はURLとは異なり、呼び出し全体に適用される。詳細は [SPEC.md](SPEC.md) を参照。
+アプリに含まれる実行ファイル `DeviceLauncher` からも操作できる。CLIでは全件に `--collapse`、直前のIDまたはIDリストに `--collapse-group` を指定できる。詳細は [SPEC.md](SPEC.md) を参照。
 
 ## 開発
 

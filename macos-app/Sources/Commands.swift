@@ -224,8 +224,12 @@ struct InsertCommand {
         while let flag = remaining.popFirst() {
             guard flag.hasPrefix("--") else { throw Self.invalidArgument(flag, "Expected an option") }
             let option = String(flag.dropFirst(2))
-            if option == "hide-window", let previousIDs {
-                guard Self.apply(.hideWindow, to: previousIDs, in: &options) else {
+            if option == "collapse-group" || (option == "hide-window" && previousIDs != nil) {
+                guard let previousIDs else {
+                    throw Self.invalidArgument(flag, "Place after --device-id in the same format group")
+                }
+                let modifier: Modifier = option == "collapse-group" ? .collapse : .hideWindow
+                guard Self.apply(modifier, to: previousIDs, in: &options) else {
                     throw Self.invalidArgument(flag, "Duplicate modifier")
                 }
                 continue
@@ -579,8 +583,9 @@ enum LauncherCommand {
     private static var usage: LauncherError {
         LauncherError("""
             Usage: DeviceLauncher show | toggle
-                   DeviceLauncher insert [--position <end|right>] [--collapse] [--hide-window] --format <bitwig-native|vst3|clap|vst2|bitwig-preset> --device-id <ID or .bwpreset filename> [<ID> ...] [--hide-window]
+                   DeviceLauncher insert [--position <end|right>] [--collapse] [--hide-window] --format <bitwig-native|vst3|clap|vst2|bitwig-preset> --device-id <ID or .bwpreset filename> [<ID> ...] [--collapse-group] [--hide-window]
                    Repeat --format before the next IDs to change formats.
+                   Place --collapse-group after an ID or ID list to fold that group. --collapse folds all devices.
                    Place --hide-window before the first IDs for all devices, or after an ID or ID list for that group.
                    DeviceLauncher device set --track master --name <display name> [--enabled <on|off>] [--window <show|hide>]
                    Specify at least one of --enabled or --window.
