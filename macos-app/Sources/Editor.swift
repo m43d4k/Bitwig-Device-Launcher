@@ -14,6 +14,7 @@ final class LibraryEditor: NSWindowController {
     private let identifier = NSTextField(string: "")
     private let format = NSPopUpButton()
     private let deviceID = NSTextField(string: "")
+    private let collapse = NSButton(checkboxWithTitle: "Collapse", target: nil, action: nil)
     private var identifierRow: NSGridRow?
     private var deviceIDRow: NSGridRow?
     private let position = NSPopUpButton()
@@ -56,6 +57,7 @@ final class LibraryEditor: NSWindowController {
             [vertical([NSTextField(labelWithString: "Identifier"), identifier])],
             [vertical([NSTextField(labelWithString: "Device ID"), deviceID])],
             [row([NSTextField(labelWithString: "Format"), format])],
+            [collapse],
         ])
         identifierRow = cardFields.row(at: 1)
         deviceIDRow = cardFields.row(at: 2)
@@ -183,6 +185,7 @@ final class LibraryEditor: NSWindowController {
         identifier.stringValue = isPreset ? card?.insertionID ?? "" : ""
         format.selectItem(at: DeviceFormat.allCases.firstIndex(of: card?.format ?? .native) ?? 0)
         deviceID.stringValue = isPreset ? "" : card?.deviceID ?? ""
+        collapse.state = card?.collapse == true ? .on : .off
         changeFormat()
     }
 
@@ -271,7 +274,7 @@ final class LibraryEditor: NSWindowController {
             }
             let card = DeviceCard(
                 id: existing?.id ?? UUID(), title: title, identifier: cardIdentifier,
-                format: kind, deviceID: id, image: existing?.image
+                format: kind, deviceID: id, image: existing?.image, collapse: collapse.state == .on
             )
             try update { library in
                 if replace {

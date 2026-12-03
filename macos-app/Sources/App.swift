@@ -255,9 +255,10 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
     private func insert(_ card: DeviceCard) {
         guard let store else { return }
         let position = library.position
+        let mode: InsertionClient.Mode = card.collapse == true ? .collapsed : .standard
         dismissLauncher()
         Task {
-            let reply = await InsertionClient.insert(card: card, position: position, store: store)
+            let reply = await InsertionClient.insert(card: card, position: position, store: store, mode: mode)
             log("\(card.title) · \(reply.message)", failed: !reply.accepted)
         }
     }

@@ -90,6 +90,7 @@ struct DeviceCard: Codable, Identifiable {
     var format: DeviceFormat
     var deviceID: String?
     var image: String? // Imported image path from older libraries.
+    var collapse: Bool? // Older libraries omit this setting.
 
     var insertionID: String {
         // Earlier preset cards stored the filename in deviceID.

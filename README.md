@@ -58,6 +58,7 @@ open "macos-app/build/Device Launcher.app"
 | Format | Bitwig Native / VST3 / CLAP / VST2 / Bitwig Preset |
 | Device ID | [デバイスID](#device-idの調べ方)（プリセット以外） |
 | Identifier | プリセットのファイル名（Bitwig Presetのみ） |
+| Collapse | オンにすると、ランチャーからの挿入時にデバイスパネル内で折りたたむ（初期値はオフ） |
 
 登録済みのカードは `Update Card` で更新できる。
 
