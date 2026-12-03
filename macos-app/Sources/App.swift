@@ -94,7 +94,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         case "insert":
             guard let command = InsertCommand(url: url) else {
                 log("Invalid insert URL. Specify format and device-id or device-ids. "
-                    + "Place collapse with no value after the device-id or device-ids to collapse.",
+                    + "Place collapse or hide-window after device-id or device-ids to apply it to those devices.",
                     failed: true)
                 return
             }

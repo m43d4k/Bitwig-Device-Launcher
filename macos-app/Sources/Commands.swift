@@ -21,8 +21,10 @@ private enum ControllerClient {
         }
     }
 
-    static func post(to url: URL, body: String, headers: [String: String]) async throws -> Response {
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+    static func post(
+        to url: URL, body: String, headers: [String: String], timeout: TimeInterval = 5
+    ) async throws -> Response {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.httpMethod = "POST"
         request.setValue("1", forHTTPHeaderField: "X-Bitwig-Device-Launcher")
         for (field, value) in headers {
@@ -55,13 +57,7 @@ enum InsertionClient {
         baseURL: URL = ControllerClient.baseURL
     ) async -> CommandReply {
         do {
-            let id = try card.format.canonicalID(card.insertionID)
-            let payload: String
-            if card.format == .preset {
-                payload = try store.presetURL(named: id).path
-            } else {
-                payload = id
-            }
+            let payload = try payload(for: card, store: store)
             let route = baseURL.appendingPathComponent(mode.rawValue, isDirectory: true)
             let response = try await ControllerClient.post(
                 to: route.appendingPathComponent(card.format.rawValue),
@@ -73,29 +69,78 @@ enum InsertionClient {
             return CommandReply(message: error.localizedDescription, accepted: false)
         }
     }
+
+    struct BatchItem {
+        let card: DeviceCard
+        let collapse: Bool
+        let hideWindow: Bool
+    }
+
+    static func insertBatch(
+        _ items: [BatchItem], position: InsertPosition, store: LibraryStore,
+        baseURL: URL = ControllerClient.baseURL
+    ) async throws -> [CommandReply] {
+        guard items.count <= 129 else { throw LauncherError("The insertion chain is too large.") }
+        let rows = try items.map { item in
+            let id = try payload(for: item.card, store: store)
+            guard id.utf8.count <= 1024, !id.contains("\n"), !id.contains("\t") else {
+                throw LauncherError("Invalid device ID or preset path.")
+            }
+            let flags = (item.collapse ? "c" : "") + (item.hideWindow ? "h" : "")
+            return "\(item.card.format.rawValue)\t\(flags)\t\(id)"
+        }
+        let response = try await ControllerClient.post(
+            to: baseURL.appendingPathComponent("insert-batch"),
+            body: rows.joined(separator: "\n"),
+            headers: ["X-Bitwig-Device-Launcher-Position": position.rawValue],
+            timeout: Double(items.count) * 3 + 6
+        )
+        let lines = response.message.components(separatedBy: "\n")
+        guard [202, 409].contains(response.http?.statusCode ?? 0), lines.count <= items.count else {
+            throw LauncherError(response.message)
+        }
+
+        let replies = zip(items, lines).map { item, line in
+            let mode: Mode = item.collapse ? .collapsed : .verified
+            return CommandReply(message: line, accepted: line.hasPrefix(mode.acceptedPrefix))
+        }
+        if replies.allSatisfy(\.accepted), replies.count != items.count || response.http?.statusCode != 202 {
+            throw LauncherError("The Bitwig extension returned an incomplete insertion response.")
+        }
+        return replies
+    }
+
+    private static func payload(for card: DeviceCard, store: LibraryStore) throws -> String {
+        let id = try card.format.canonicalID(card.insertionID)
+        return card.format == .preset ? try store.presetURL(named: id).path : id
+    }
 }
 
 struct InsertCommand {
+    private enum Modifier: String {
+        case collapse
+        case hideWindow = "hide-window"
+    }
+
     private struct Option {
         let name: String
         let value: String?
-        var collapse = false
+        var modifiers: Set<Modifier> = []
     }
 
-    private let devices: [(format: DeviceFormat, id: String, collapse: Bool)]
+    private let devices: [(format: DeviceFormat, id: String, modifiers: Set<Modifier>)]
     private let position: InsertPosition?
-    private let collapseAll: Bool
+    private let allModifiers: Set<Modifier>
 
     private init?(options: [Option]) {
-        var devices: [(format: DeviceFormat, id: String, collapse: Bool)] = []
+        var devices: [(format: DeviceFormat, id: String, modifiers: Set<Modifier>)] = []
         var format: DeviceFormat?
-        var ids: [(id: String, collapse: Bool)] = []
+        var ids: [(id: String, modifiers: Set<Modifier>)] = []
         var position: InsertPosition?
-        var collapseAll = false
+        var allModifiers: Set<Modifier> = []
         for option in options {
-            if option.name == "collapse" {
-                guard !collapseAll, option.value == nil else { return nil }
-                collapseAll = true
+            if let modifier = Modifier(rawValue: option.name) {
+                guard option.value == nil, allModifiers.insert(modifier).inserted else { return nil }
                 continue
             }
             guard let value = option.value else { return nil }
@@ -104,12 +149,12 @@ struct InsertCommand {
                 guard let next = DeviceFormat(rawValue: value), next != .unassigned else { return nil }
                 if let format {
                     guard !ids.isEmpty else { return nil }
-                    devices.append(contentsOf: ids.map { (format, $0.id, $0.collapse) })
+                    devices.append(contentsOf: ids.map { (format, $0.id, $0.modifiers) })
                     ids.removeAll()
                 }
                 format = next
             case "device-id":
-                ids.append((value, option.collapse))
+                ids.append((value, option.modifiers))
             case "position":
                 guard position == nil, let next = InsertPosition(rawValue: value.capitalized) else { return nil }
                 position = next
@@ -118,30 +163,51 @@ struct InsertCommand {
             }
         }
         guard let format, !ids.isEmpty else { return nil }
-        devices.append(contentsOf: ids.map { (format, $0.id, $0.collapse) })
+        devices.append(contentsOf: ids.map { (format, $0.id, $0.modifiers) })
         self.devices = devices
         self.position = position
-        self.collapseAll = collapseAll
+        self.allModifiers = allModifiers
+    }
+
+    private static func apply(_ modifier: Modifier, to ids: Range<Int>, in options: inout [Option]) -> Bool {
+        guard !options[ids.lowerBound].modifiers.contains(modifier) else { return false }
+        for index in ids {
+            options[index].modifiers.insert(modifier)
+        }
+        return true
     }
 
     init?(arguments: ArraySlice<String>) {
         var remaining = arguments
         var options: [Option] = []
+        var previousIDs: Range<Int>?
+        var hasIDs = false
         while let flag = remaining.popFirst() {
             guard flag.hasPrefix("--") else { return nil }
             let option = String(flag.dropFirst(2))
-            if option == "collapse" {
+            if option == "hide-window", let previousIDs {
+                guard Self.apply(.hideWindow, to: previousIDs, in: &options) else { return nil }
+                continue
+            }
+            if let modifier = Modifier(rawValue: option) {
+                guard modifier != .hideWindow || !hasIDs else { return nil }
                 options.append(Option(name: option, value: nil))
                 continue
             }
             guard let value = remaining.popFirst(),
-                  !["--format", "--device-id", "--position", "--collapse"].contains(value) else { return nil }
+                  !["--format", "--device-id", "--position", "--collapse", "--hide-window"].contains(value)
+            else { return nil }
+            let start = options.count
             options.append(Option(name: option, value: value))
             if option == "device-id" {
                 while let id = remaining.first, !id.hasPrefix("--") {
                     options.append(Option(name: option, value: id))
                     remaining.removeFirst()
                 }
+                previousIDs = start..<options.count
+                hasIDs = true
+            } else if option == "format" {
+                previousIDs = nil
             }
         }
         self.init(options: options)
@@ -155,16 +221,21 @@ struct InsertCommand {
               let items = components.percentEncodedQueryItems else { return nil }
         var options: [Option] = []
         var previousIDs: Range<Int>?
+        var hasIDs = false
         for item in items {
             guard let name = item.name.removingPercentEncoding else { return nil }
             let start = options.count
-            switch name {
-            case "collapse":
-                guard item.value == nil, let previousIDs,
-                      !options[previousIDs.lowerBound].collapse else { return nil }
-                for index in previousIDs {
-                    options[index].collapse = true
+            if let modifier = Modifier(rawValue: name) {
+                guard item.value == nil else { return nil }
+                if let previousIDs {
+                    guard Self.apply(modifier, to: previousIDs, in: &options) else { return nil }
+                } else {
+                    guard modifier == .hideWindow, !hasIDs else { return nil }
+                    options.append(Option(name: name, value: nil))
                 }
+                continue
+            }
+            switch name {
             case "device-ids":
                 guard let value = item.value, !value.isEmpty else { return nil }
                 // Split before decoding so %2C can be part of an individual ID.
@@ -173,12 +244,14 @@ struct InsertCommand {
                     options.append(Option(name: "device-id", value: id))
                 }
                 previousIDs = start..<options.count
+                hasIDs = true
             default:
                 let value = item.value?.removingPercentEncoding
                 guard item.value == nil || value != nil else { return nil }
                 options.append(Option(name: name, value: value))
                 if name == "device-id" {
                     previousIDs = start..<options.count
+                    hasIDs = true
                 } else if name == "format" {
                     previousIDs = nil
                 }
@@ -192,11 +265,28 @@ struct InsertCommand {
         library: LauncherLibrary, store: LibraryStore, report: (DeviceCard, CommandReply) -> Void
     ) async throws -> Bool {
         let position = position ?? library.position
+        if allModifiers.contains(.hideWindow) || devices.contains(where: {
+            $0.modifiers.contains(.hideWindow)
+        }) {
+            let items = try devices.map { device in
+                let card = try library.registeredCard(format: device.format, id: device.id)
+                let modifiers = allModifiers.union(device.modifiers)
+                return InsertionClient.BatchItem(card: card, collapse: modifiers.contains(.collapse),
+                                                 hideWindow: modifiers.contains(.hideWindow))
+            }
+            let replies = try await InsertionClient.insertBatch(items, position: position, store: store)
+            for (item, reply) in zip(items, replies) {
+                report(item.card, reply)
+            }
+            return replies.count == items.count && replies.allSatisfy(\.accepted)
+        }
+
         let defaultMode: InsertionClient.Mode = devices.count > 1 ? .verified : .standard
         for device in devices {
             let card = try library.registeredCard(format: device.format, id: device.id)
-            let mode: InsertionClient.Mode = collapseAll || device.collapse ? .collapsed : defaultMode
-            let reply = await InsertionClient.insert(card: card, position: position, store: store, mode: mode)
+            let collapse = allModifiers.contains(.collapse) || device.modifiers.contains(.collapse)
+            let reply = await InsertionClient.insert(card: card, position: position, store: store,
+                                                     mode: collapse ? .collapsed : defaultMode)
             report(card, reply)
             guard reply.accepted else { return false }
         }
@@ -424,8 +514,9 @@ enum LauncherCommand {
     private static var usage: LauncherError {
         LauncherError("""
             Usage: DeviceLauncher show | toggle
-                   DeviceLauncher insert [--position <end|right>] [--collapse] --format <bitwig-native|vst3|clap|vst2|bitwig-preset> --device-id <ID or .bwpreset filename> [<ID> ...]
+                   DeviceLauncher insert [--position <end|right>] [--collapse] [--hide-window] --format <bitwig-native|vst3|clap|vst2|bitwig-preset> --device-id <ID or .bwpreset filename> [<ID> ...] [--hide-window]
                    Repeat --format before the next IDs to change formats.
+                   Place --hide-window before the first IDs for all devices, or after an ID or ID list for that group.
                    DeviceLauncher device set --track master --name <display name> [--enabled <on|off>] [--window <show|hide>]
                    Specify at least one of --enabled or --window.
                    DeviceLauncher device toggle --track master --name <display name>

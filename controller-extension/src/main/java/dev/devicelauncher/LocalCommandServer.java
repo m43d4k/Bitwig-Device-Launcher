@@ -5,6 +5,8 @@ import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -20,12 +22,14 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
 import dev.devicelauncher.InsertionTestExtension.InsertionResult;
+import dev.devicelauncher.VerifiedInsertion.Step;
 
 final class LocalCommandServer implements AutoCloseable {
     static final int PORT = 43187;
     private static final String INSERT_PATH = "/insert/";
     private static final String INSERT_VERIFIED_PATH = "/insert-verified/";
     private static final String INSERT_COLLAPSED_PATH = "/insert-collapsed/";
+    private static final String INSERT_BATCH_PATH = "/insert-batch";
     private static final String SET_MASTER_PATH = "/device/set/master";
     private static final String TOGGLE_MASTER_PATH = "/device/toggle/master";
     private static final String CHAIN_PATH = "/device/chain";
@@ -35,6 +39,8 @@ final class LocalCommandServer implements AutoCloseable {
     private static final String WINDOW_HEADER = "X-Bitwig-Device-Launcher-Window";
     private static final String CHAIN_WAIT_HEADER = "X-Bitwig-Device-Launcher-Chain-Wait-Ms";
     private static final int MAX_BODY_BYTES = 1024;
+    private static final int MAX_BATCH_BYTES = VerifiedInsertion.BANK_SIZE * (MAX_BODY_BYTES + 18);
+    private static final int BATCH_TIMEOUT_MILLIS = VerifiedInsertion.BANK_SIZE * 3_000 + 3_000;
 
     private record Reply(int status, String message, long waitingMillis) {
         Reply(int status, String message) {
@@ -63,6 +69,7 @@ final class LocalCommandServer implements AutoCloseable {
     private final ArrayBlockingQueue<FutureTask<CompletableFuture<Reply>>> pending = new ArrayBlockingQueue<>(1);
     private final Function<DeviceInsertion, InsertionResult> insert;
     private final BiFunction<DeviceInsertion, Boolean, CompletableFuture<InsertionResult>> insertVerified;
+    private final Function<List<Step>, CompletableFuture<List<InsertionResult>>> insertBatch;
     private final Function<DeviceSet, CompletableFuture<MasterDeviceControl.Result>> set;
     private final Function<String, CompletableFuture<MasterDeviceControl.Result>> toggle;
     private final ChainControl chain;
@@ -72,12 +79,14 @@ final class LocalCommandServer implements AutoCloseable {
     LocalCommandServer(
         int port, Function<DeviceInsertion, InsertionResult> insert,
         BiFunction<DeviceInsertion, Boolean, CompletableFuture<InsertionResult>> insertVerified,
+        Function<List<Step>, CompletableFuture<List<InsertionResult>>> insertBatch,
         Function<DeviceSet, CompletableFuture<MasterDeviceControl.Result>> set,
         Function<String, CompletableFuture<MasterDeviceControl.Result>> toggle,
         ChainControl chain, Consumer<Runnable> scheduleOnController
     ) throws IOException {
         this.insert = insert;
         this.insertVerified = insertVerified;
+        this.insertBatch = insertBatch;
         this.set = set;
         this.toggle = toggle;
         this.chain = chain;
@@ -86,6 +95,7 @@ final class LocalCommandServer implements AutoCloseable {
         server.createContext(INSERT_PATH, this::handleCommand);
         server.createContext(INSERT_VERIFIED_PATH, this::handleCommand);
         server.createContext(INSERT_COLLAPSED_PATH, this::handleCommand);
+        server.createContext(INSERT_BATCH_PATH, this::handleCommand);
         server.createContext(SET_MASTER_PATH, this::handleCommand);
         server.createContext(TOGGLE_MASTER_PATH, this::handleCommand);
         server.createContext(CHAIN_PATH, this::handleCommand);
@@ -139,6 +149,10 @@ final class LocalCommandServer implements AutoCloseable {
             }, 1_000, 3_500, "error verified_insertion_failed result_unknown");
         }
         return switch (path) {
+            case INSERT_BATCH_PATH -> new Route(exchange -> {
+                List<Step> steps = readInsertionBatch(exchange);
+                return () -> insertBatch.apply(steps).thenApply(LocalCommandServer::batchReply);
+            }, 1_000, BATCH_TIMEOUT_MILLIS, "error verified_insertion_failed result_unknown");
             case CHAIN_PATH -> chainRoute(ChainControl.Command.ADVANCE);
             case CHAIN_PATH + "/cancel" -> chainRoute(ChainControl.Command.CANCEL);
             case CHAIN_PATH + "/status" -> chainRoute(ChainControl.Command.STATUS);
@@ -226,8 +240,22 @@ final class LocalCommandServer implements AutoCloseable {
             case CHAIN_TOO_LARGE -> new Reply(409, "error insertion_chain_too_large");
             case INSERTION_UNVERIFIED -> new Reply(409, "error insertion_unverified result_unknown");
             case COLLAPSE_UNVERIFIED -> new Reply(409, "error collapse_unverified result_unknown");
+            case WINDOW_HIDE_UNVERIFIED -> new Reply(409, "error window_hide_unverified inserted");
             case BUSY -> new Reply(503, "error controller_busy");
         };
+    }
+
+    private static Reply batchReply(List<InsertionResult> results) {
+        var messages = new ArrayList<String>(results.size());
+        int status = 202;
+        for (InsertionResult result : results) {
+            Reply reply = insertionReply(result);
+            if (status == 202) {
+                status = reply.status();
+            }
+            messages.add(reply.message());
+        }
+        return new Reply(status, String.join("\n", messages));
     }
 
     private static Reply deviceReply(MasterDeviceControl.Result result) {
@@ -250,9 +278,36 @@ final class LocalCommandServer implements AutoCloseable {
         return DeviceInsertion.parse(format, readBody(exchange, "invalid_device_id"), position);
     }
 
+    private static List<Step> readInsertionBatch(HttpExchange exchange) throws IOException {
+        String invalid = "invalid_insertion_batch";
+        String position = exchange.getRequestHeaders().getFirst(POSITION_HEADER);
+        String[] rows = readBody(exchange, invalid, MAX_BATCH_BYTES).split("\n", -1);
+        if (rows.length > VerifiedInsertion.BANK_SIZE) {
+            throw new IllegalArgumentException("insertion_chain_too_large");
+        }
+        var steps = new ArrayList<Step>(rows.length);
+        for (String row : rows) {
+            String[] fields = row.split("\t", -1);
+            if (fields.length != 3 || fields[2].getBytes(StandardCharsets.UTF_8).length > MAX_BODY_BYTES) {
+                throw new IllegalArgumentException(invalid);
+            }
+            String flags = fields[1];
+            if (!flags.isEmpty() && !flags.equals("c") && !flags.equals("h") && !flags.equals("ch")) {
+                throw new IllegalArgumentException(invalid);
+            }
+            var request = DeviceInsertion.parse(fields[0], fields[2], position);
+            steps.add(new Step(request, flags.contains("c"), flags.contains("h")));
+        }
+        return List.copyOf(steps);
+    }
+
     private static String readBody(HttpExchange exchange, String invalidBodyError) throws IOException {
-        byte[] body = exchange.getRequestBody().readNBytes(MAX_BODY_BYTES + 1);
-        if (body.length > MAX_BODY_BYTES) {
+        return readBody(exchange, invalidBodyError, MAX_BODY_BYTES);
+    }
+
+    private static String readBody(HttpExchange exchange, String invalidBodyError, int maxBytes) throws IOException {
+        byte[] body = exchange.getRequestBody().readNBytes(maxBytes + 1);
+        if (body.length > maxBytes) {
             throw new IllegalArgumentException(invalidBodyError);
         }
         try {

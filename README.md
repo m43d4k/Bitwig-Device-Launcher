@@ -119,6 +119,7 @@ open -g 'bitwig-device-launcher://insert?format=vst3&device-id=VST3_ID'
 | `device-ids` | デバイスID（カンマ区切りで複数件） |
 | `position` | `end` / `right`（省略時はエディターの設定） |
 | `collapse` | 直前のIDまたはIDリストを折りたたむ |
+| `hide-window` | 挿入完了後に対象のプラグインウィンドウを閉じる |
 
 対応するデバイス形式：
 
@@ -168,6 +169,20 @@ open -g 'bitwig-device-launcher://insert?'\
 ```
 
 `collapse` を省略したデバイスはBitwigの通常の表示状態で挿入される。
+
+### 挿入後にプラグインウィンドウを閉じる
+
+`&hide-window` を最初のIDより前に置くと呼び出し全体に適用される。`device-id` または `device-ids` の直後に置くと、そのIDまたはリストだけに適用される。`collapse` と併用できる。
+
+```bash
+# リスト全体
+open -g 'bitwig-device-launcher://insert?format=vst3&device-ids=ID_A,ID_B&hide-window'
+
+# 最初のCLAPだけ
+open -g 'bitwig-device-launcher://insert?format=clap&device-id=ID_A&hide-window&device-id=ID_B'
+```
+
+CLIでは同じ位置に `--hide-window` を置く。指定順に挿入し、挿入完了後に対象のプラグインウィンドウを閉じる。`position=right` では開始時に選択したデバイスの右に指定順で並ぶ。プラグインウィンドウは挿入時に一時的に表示されることがある。
 
 ### プリセットの挿入
 

@@ -1,6 +1,7 @@
 package dev.devicelauncher;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
@@ -12,6 +13,8 @@ import com.bitwig.extension.controller.api.InsertionPoint;
 import com.bitwig.extension.controller.api.PinnableCursorDevice;
 import com.bitwig.extension.controller.api.SettableEnumValue;
 
+import dev.devicelauncher.VerifiedInsertion.Step;
+
 public final class InsertionTestExtension extends ControllerExtension {
     private static final UUID EQ_PLUS_ID = UUID.fromString("e4815188-ba6f-4d14-bcfc-2dcb8f778ccb");
     private static final DeviceInsertion EQ_PLUS = new DeviceInsertion(
@@ -22,7 +25,7 @@ public final class InsertionTestExtension extends ControllerExtension {
 
     enum InsertionResult {
         RIGHT, END, RIGHT_INSERTED, END_INSERTED, RIGHT_COLLAPSED, END_COLLAPSED, NO_TRACK, PINNED,
-        TARGET_UNAVAILABLE, CHAIN_TOO_LARGE, INSERTION_UNVERIFIED, COLLAPSE_UNVERIFIED, BUSY
+        TARGET_UNAVAILABLE, CHAIN_TOO_LARGE, INSERTION_UNVERIFIED, COLLAPSE_UNVERIFIED, WINDOW_HIDE_UNVERIFIED, BUSY
     }
 
     private LocalCommandServer server;
@@ -61,6 +64,7 @@ public final class InsertionTestExtension extends ControllerExtension {
             server = new LocalCommandServer(LocalCommandServer.PORT,
                 request -> insertDevice(request, track, device, position.get()),
                 (request, collapse) -> insertVerifiedDevice(request, track, device, position.get(), collapse),
+                steps -> insertBatch(steps, track, device, position.get()),
                 masterDevices::set, masterDevices::toggle, chain, task -> host.scheduleTask(task, 0));
             host.println("External commands listening on 127.0.0.1:" + server.port());
         } catch (IOException e) {
@@ -101,6 +105,17 @@ public final class InsertionTestExtension extends ControllerExtension {
             case RIGHT, END -> verifiedInsertion.insert(request, destination == InsertionResult.RIGHT, collapse);
             default -> CompletableFuture.completedFuture(destination);
         };
+    }
+
+    private CompletableFuture<List<InsertionResult>> insertBatch(
+        List<Step> steps, CursorTrack track, PinnableCursorDevice device, String defaultPosition
+    ) {
+        String position = steps.getFirst().request().position();
+        InsertionResult destination = destination(track, device, position == null ? defaultPosition : position);
+        if (destination != InsertionResult.RIGHT && destination != InsertionResult.END) {
+            return CompletableFuture.completedFuture(List.of(destination));
+        }
+        return verifiedInsertion.insertBatch(steps, destination == InsertionResult.RIGHT);
     }
 
     private static InsertionResult destination(CursorTrack track, PinnableCursorDevice device, String position) {
