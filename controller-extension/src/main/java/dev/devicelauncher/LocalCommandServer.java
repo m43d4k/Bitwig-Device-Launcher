@@ -37,6 +37,7 @@ final class LocalCommandServer implements AutoCloseable {
     private static final String SET_MASTER_PATH = "/device/set/master";
     private static final String TOGGLE_MASTER_PATH = "/device/toggle/master";
     private static final String CHAIN_PATH = "/device/chain";
+    private static final String TOGGLE_DEVICE_SECTION_PATH = "/device/section/toggle";
     private static final String CLIENT_HEADER = "X-Bitwig-Device-Launcher";
     private static final String POSITION_HEADER = "X-Bitwig-Device-Launcher-Position";
     private static final String ENABLED_HEADER = "X-Bitwig-Device-Launcher-Enabled";
@@ -82,6 +83,7 @@ final class LocalCommandServer implements AutoCloseable {
     private final Function<DeviceSet, CompletableFuture<MasterDeviceControl.Result>> set;
     private final Function<String, CompletableFuture<MasterDeviceControl.Result>> toggle;
     private final ChainControl chain;
+    private final Runnable toggleDeviceSection;
     private final Consumer<Runnable> scheduleOnController;
     private volatile boolean closed;
 
@@ -91,7 +93,7 @@ final class LocalCommandServer implements AutoCloseable {
         Function<List<Step>, CompletableFuture<Report>> insertBatch,
         Function<DeviceSet, CompletableFuture<MasterDeviceControl.Result>> set,
         Function<String, CompletableFuture<MasterDeviceControl.Result>> toggle,
-        ChainControl chain, Consumer<Runnable> scheduleOnController
+        ChainControl chain, Runnable toggleDeviceSection, Consumer<Runnable> scheduleOnController
     ) throws IOException {
         this.insert = insert;
         this.insertVerified = insertVerified;
@@ -99,6 +101,7 @@ final class LocalCommandServer implements AutoCloseable {
         this.set = set;
         this.toggle = toggle;
         this.chain = chain;
+        this.toggleDeviceSection = toggleDeviceSection;
         this.scheduleOnController = scheduleOnController;
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 1);
         server.createContext(INSERT_PATH, this::handleCommand);
@@ -108,6 +111,7 @@ final class LocalCommandServer implements AutoCloseable {
         server.createContext(SET_MASTER_PATH, this::handleCommand);
         server.createContext(TOGGLE_MASTER_PATH, this::handleCommand);
         server.createContext(CHAIN_PATH, this::handleCommand);
+        server.createContext(TOGGLE_DEVICE_SECTION_PATH, this::handleCommand);
         server.start();
     }
 
@@ -168,6 +172,15 @@ final class LocalCommandServer implements AutoCloseable {
             case CHAIN_PATH -> chainRoute(ChainControl.Command.ADVANCE);
             case CHAIN_PATH + "/cancel" -> chainRoute(ChainControl.Command.CANCEL);
             case CHAIN_PATH + "/status" -> chainRoute(ChainControl.Command.STATUS);
+            case TOGGLE_DEVICE_SECTION_PATH -> Route.immediate(exchange -> {
+                if (!readBody(exchange, "unexpected_device_section_body").isEmpty()) {
+                    throw new IllegalArgumentException("unexpected_device_section_body");
+                }
+                return () -> {
+                    toggleDeviceSection.run();
+                    return CompletableFuture.completedFuture(new Reply(202, "accepted result_unverified"));
+                };
+            }, "error device_section_toggle_failed result_unknown");
             case SET_MASTER_PATH -> Route.master(exchange -> {
                 var headers = exchange.getRequestHeaders();
                 DeviceSet command = DeviceSet.parse(readBody(exchange, "invalid_device_name"),

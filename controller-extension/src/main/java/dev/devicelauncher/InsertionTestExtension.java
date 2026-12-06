@@ -6,6 +6,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 import com.bitwig.extension.controller.ControllerExtension;
+import com.bitwig.extension.controller.api.Application;
 import com.bitwig.extension.controller.api.ControllerHost;
 import com.bitwig.extension.controller.api.CursorDeviceFollowMode;
 import com.bitwig.extension.controller.api.CursorTrack;
@@ -61,12 +62,14 @@ public final class InsertionTestExtension extends ControllerExtension {
         masterDevices = new MasterDeviceControl(host, host.createMasterTrack(0));
         chain = new ChainControl(host, track, device);
         verifiedInsertion = new VerifiedInsertion(host, track, device);
+        var deviceSectionVisible = host.createMixer(Application.PANEL_LAYOUT_MIX).isDeviceSectionVisible();
         try {
             server = new LocalCommandServer(LocalCommandServer.PORT,
                 request -> insertDevice(request, track, device, position.get()),
                 (request, collapse) -> insertVerifiedDevice(request, track, device, position.get(), collapse),
                 steps -> insertBatch(steps, track, device, position.get()),
-                masterDevices::set, masterDevices::toggle, chain, task -> host.scheduleTask(task, 0));
+                masterDevices::set, masterDevices::toggle, chain, deviceSectionVisible::toggle,
+                task -> host.scheduleTask(task, 0));
             host.println("External commands listening on 127.0.0.1:" + server.port());
         } catch (IOException e) {
             report("External commands unavailable on 127.0.0.1:" + LocalCommandServer.PORT + " | " + e.getMessage());

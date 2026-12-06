@@ -572,6 +572,29 @@ struct DeviceCommand {
     }
 }
 
+enum DeviceSectionToggle {
+    static let activityName = "Mix View Devices Section"
+
+    static func matches(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
+        return components.scheme == LauncherCommand.scheme && components.host == "device"
+            && components.percentEncodedPath == "/section/toggle" && components.percentEncodedQuery == nil
+            && components.fragment == nil && components.user == nil && components.password == nil
+            && components.port == nil
+    }
+
+    static func send(baseURL: URL = ControllerClient.baseURL) async -> CommandReply {
+        do {
+            let response = try await ControllerClient.post(
+                to: baseURL.appendingPathComponent("device/section/toggle"), body: "", headers: [:]
+            )
+            return response.reply { $0 == "accepted result_unverified" }
+        } catch {
+            return CommandReply(message: error.localizedDescription, accepted: false)
+        }
+    }
+}
+
 enum ChainCommand: String {
     case advance = "chain"
     case cancel = "chain/cancel"
@@ -657,6 +680,10 @@ enum LauncherCommand {
                     [url], withApplicationAt: Bundle.main.bundleURL, configuration: configuration
                 )
                 return 0
+            }
+            if arguments == ["device", "section", "toggle"] {
+                let reply = await DeviceSectionToggle.send(baseURL: baseURL)
+                return report(reply, for: DeviceSectionToggle.activityName, activity: activity)
             }
             if arguments.first == "device" {
                 return try await runDeviceCommand(arguments.dropFirst())
@@ -757,6 +784,7 @@ enum LauncherCommand {
                    DeviceLauncher device set --track master --name <display name> [--enabled <on|off>] [--window <show|hide>]
                    Specify at least one of --enabled or --window.
                    DeviceLauncher device toggle --track master --name <display name>
+                   DeviceLauncher device section toggle
                    DeviceLauncher device chain [cancel]
             """)
     }

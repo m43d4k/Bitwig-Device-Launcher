@@ -11,6 +11,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -47,6 +48,7 @@ public final class VerifiedInsertionTest {
         stopsAtFailure(InsertionResult.COLLAPSE_UNVERIFIED, "c", "collapse_unverified inserted", 2);
         stopsAtFailure(InsertionResult.WINDOW_HIDE_UNVERIFIED, "h", "window_hide_unverified inserted", 2);
         rejectsBatchBeforeDispatch();
+        deviceSectionToggleReplies();
     }
 
     private static void orderedRight(boolean hideWindow) throws InterruptedException {
@@ -135,7 +137,7 @@ public final class VerifiedInsertionTest {
             var failure = result == InsertionResult.COLLAPSE_UNVERIFIED
                 ? new Failure("collapse", "collapse_readback_unconfirmed", true, 1) : null;
             return CompletableFuture.completedFuture(new Report(List.of(result), failure));
-        }, null, null, null, null, Runnable::run)) {
+        }, null, null, null, null, null, Runnable::run)) {
             String collapseRoute = "/insert-collapsed/clap";
             checkReply(post(server.port(), collapseRoute, "missing"), 409, "error insertion_unverified result_unknown");
             checkReply(post(server.port(), collapseRoute, "collapsed"), 202, "accepted collapsed position=End");
@@ -149,6 +151,18 @@ public final class VerifiedInsertionTest {
             var legacyExpanded = post(server.port(), collapseRoute, "expanded", false);
             checkReply(legacyExpanded, 409, "error collapse_unverified inserted");
             checkDiagnostic(legacyExpanded, "");
+        }
+    }
+
+    private static void deviceSectionToggleReplies() throws Exception {
+        var toggles = new AtomicInteger();
+        try (var server = new LocalCommandServer(0, null, null, null, null, null, null,
+            toggles::incrementAndGet, Runnable::run)) {
+            String route = "/device/section/toggle";
+            checkReply(post(server.port(), route, ""), 202, "accepted result_unverified");
+            checkReply(post(server.port(), route, "unexpected"), 400, "error unexpected_device_section_body");
+            checkReply(post(server.port(), route, ""), 202, "accepted result_unverified");
+            check(toggles.get() == 2, "one toggle per valid request");
         }
     }
 
@@ -223,7 +237,7 @@ public final class VerifiedInsertionTest {
     private static LocalCommandServer server(
         Function<List<Step>, CompletableFuture<Report>> insert
     ) throws IOException {
-        return new LocalCommandServer(0, null, null, insert, null, null, null, Runnable::run);
+        return new LocalCommandServer(0, null, null, insert, null, null, null, null, Runnable::run);
     }
 
     private static HttpResponse<String> post(int port, String body) throws Exception {

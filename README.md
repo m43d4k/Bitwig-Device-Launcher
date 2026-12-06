@@ -8,6 +8,7 @@
 - URLスキーム・CLIによる単体／複数デバイスの挿入
 - 挿入時の折りたたみ、プラグインウィンドウの非表示
 - マスタートラック上のプラグインのオン・オフ、ウィンドウ操作
+- Mix Viewのデバイス一覧の表示切り替え
 - 選択範囲のデバイスをChainにまとめる
 
 ## 動作環境
@@ -135,6 +136,17 @@ open -g 'bitwig-device-launcher://device/set?track=master&name=Check%20EQ&enable
 
 # ウィンドウの開閉状態を基準に切り替え
 open -g 'bitwig-device-launcher://device/toggle?track=master&name=Check%20EQ'
+```
+
+### Mix Viewのデバイス一覧を切り替える
+
+Bitwig StudioでMix Viewを開き、メニューバーの `Toggle Mix View Devices Section` を選ぶ。各トラックのデバイス一覧が表示中なら非表示に、非表示なら表示に切り替わる。
+
+```bash
+open -g 'bitwig-device-launcher://device/section/toggle'
+
+# CLI
+"macos-app/build/Device Launcher.app/Contents/MacOS/DeviceLauncher" device section toggle
 ```
 
 ### デバイスをChainにまとめる

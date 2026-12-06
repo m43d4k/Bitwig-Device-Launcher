@@ -67,7 +67,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
             do { try switchLibrary(to: configured) }
             catch { log(error.localizedDescription, failed: true) }
         } else if ProcessInfo.processInfo.environment["DEVICE_LAUNCHER_BACKGROUND_START"] != "1"
-            && !pendingURLs.contains(where: { ChainCommand(url: $0) != nil }) {
+            && !pendingURLs.contains(where: { ChainCommand(url: $0) != nil || DeviceSectionToggle.matches($0) }) {
             chooseLibrary()
         }
         ready = true
@@ -118,12 +118,16 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
                 }
             }
         case "device":
+            if DeviceSectionToggle.matches(url) {
+                toggleDeviceSection()
+                return
+            }
             if let command = ChainCommand(url: url) {
                 runChainCommand(command)
                 return
             }
             guard let command = DeviceCommand(url: url) else {
-                log("Invalid device URL. Use /chain, /chain/cancel, /set or /toggle.", failed: true)
+                log("Invalid device URL. Use /chain, /chain/cancel, /section/toggle, /set or /toggle.", failed: true)
                 return
             }
             runDeviceCommand(command)
@@ -135,6 +139,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         refreshActivity()
         menu.removeAllItems()
         addMenuItem("Show Launcher", #selector(showLauncher))
+        addMenuItem("Toggle Mix View Devices Section", #selector(toggleDeviceSection))
         addMenuItem("Edit Library…", #selector(showEditor))
         addMenuItem("Choose Bitwig My Library…", #selector(chooseLibrary))
         menu.addItem(.separator())
@@ -266,6 +271,15 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         Task {
             let reply = await InsertionClient.insert(card: card, position: position, store: store, mode: mode)
             log("\(card.title) · \(reply.activityMessage)", failed: !reply.accepted)
+        }
+    }
+
+    @objc private func toggleDeviceSection() {
+        let previous = deviceCommandTask
+        deviceCommandTask = Task { [weak self] in
+            await previous?.value
+            let reply = await DeviceSectionToggle.send()
+            self?.log("\(DeviceSectionToggle.activityName) · \(reply.message)", failed: !reply.accepted)
         }
     }
 

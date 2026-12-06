@@ -4,7 +4,7 @@
 
 Bitwig Studio向けのmacOS専用デバイスランチャー。画像付きのカードから選んだデバイスを、Bitwigの選択中のトラックに挿入する。
 
-外部コマンドでは、ランチャーの表示、登録済みデバイスの直接挿入、マスター上のプラグインの操作、指定範囲のデバイスの `Chain` 化ができる。
+外部コマンドでは、ランチャーの表示、登録済みデバイスの直接挿入、マスター上のプラグインの操作、Mix Viewのデバイス一覧の表示切り替え、指定範囲のデバイスの `Chain` 化ができる。
 
 ## 開発方針
 
@@ -64,7 +64,7 @@ Bitwig Studio向けのmacOS専用デバイスランチャー。画像付きの�
 
 挿入・プラグイン操作・ChainのCLIでは、終了コード `0` がコマンドの完了または要求の受理を示し、`1` がエラーを示す。コマンドの応答本文は標準出力に表示する。引数の解析やライブラリの読み込みで処理を中断した場合は、理由を標準エラー出力に表示する。
 
-URLで実行した挿入・プラグイン操作・Chainの結果は、メニューバーのアクティビティログに表示する。`open` の終了コードが示すのは、URLをアプリに渡せたかどうか。
+URLで実行した挿入・プラグイン操作・デバイス一覧の表示切り替え・Chainの結果は、メニューバーのアクティビティログに表示する。`open` の終了コードが示すのは、URLをアプリに渡せたかどうか。
 
 ショートカットの登録・監視・管理は、BetterTouchToolなどの外部ツールに委ねる。
 
@@ -188,6 +188,10 @@ open -g 'bitwig-device-launcher://device/set?track=master&name=Check%20EQ&enable
 ```bash
 open -g 'bitwig-device-launcher://device/toggle?track=master&name=Check%20EQ'
 ```
+
+### Mix Viewのデバイス一覧の表示切り替え
+
+`device section toggle` と `bitwig-device-launcher://device/section/toggle` は、Mix ViewのDevices Sectionの現在の表示状態を切り替える。メニューバーの `Toggle Mix View Devices Section` からも同じ操作を実行できる。拡張がBitwig APIに切り替えを要求すると `accepted result_unverified` を返す。
 
 Controller Extensionが変更を要求した時点で、要求を受理したことと操作結果が未確認であることを返す。
 

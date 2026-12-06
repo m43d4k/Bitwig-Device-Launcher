@@ -82,6 +82,7 @@ struct InsertCommandTest {
         try store.save(library)
 
         let activity = ActivityLog(directory: folder.appendingPathComponent("Activity"))
+        try await deviceSectionToggle(activity)
         try await waitForCLIReply(store, activity)
         try await insertionFailureActivity(store, activity)
         try await waitRequests(library, store)
@@ -158,6 +159,28 @@ struct InsertCommandTest {
     }
 
     @MainActor
+    private static func deviceSectionToggle(_ activity: ActivityLog) async throws {
+        let url = "bitwig-device-launcher://device/section/toggle"
+        precondition(DeviceSectionToggle.matches(URL(string: url)!))
+        precondition(!DeviceSectionToggle.matches(URL(string: url + "?track=master")!))
+        precondition(!DeviceSectionToggle.matches(URL(string: "bitwig-device-launcher://device/toggle")!))
+
+        let arguments = ["device", "section", "toggle"]
+        ControllerStub.respond("accepted result_unverified")
+        let code = await LauncherCommand.run(arguments, store: nil, baseURL: baseURL, activity: activity)
+        precondition(code == 0)
+        precondition(ControllerStub.requests.map { $0.url!.path } == ["/device/section/toggle"])
+        precondition(ControllerStub.requests.first?.httpMethod == "POST")
+        precondition(ControllerStub.requests.first?.value(forHTTPHeaderField: "X-Bitwig-Device-Launcher") == "1")
+        let entry = try activity.recent().first
+        precondition(entry?.message.hasPrefix("Mix View Devices Section · ") == true && entry?.failed == false)
+
+        ControllerStub.respond("error device_section_toggle_failed result_unknown", status: 500)
+        let failureCode = await LauncherCommand.run(arguments, store: nil, baseURL: baseURL, activity: activity)
+        let failure = try activity.recent().first
+        precondition(failureCode == 1 && failure?.failed == true)
+    }
+
     private static func waitForCLIReply(_ store: LibraryStore, _ activity: ActivityLog) async throws {
         let arguments = ["insert", "--format", "clap", "--device-id", "A"]
         ControllerStub.respond("accepted result_unverified position=End")
