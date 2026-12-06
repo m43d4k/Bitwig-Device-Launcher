@@ -572,21 +572,34 @@ struct DeviceCommand {
     }
 }
 
-enum DeviceSectionToggle {
-    static let activityName = "Mix View Devices Section"
+enum MixViewToggle: String {
+    case devices = "device/section/toggle"
+    case sendsAndReturns = "mixer/sends-returns/toggle"
 
-    static func matches(_ url: URL) -> Bool {
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
-        return components.scheme == LauncherCommand.scheme && components.host == "device"
-            && components.percentEncodedPath == "/section/toggle" && components.percentEncodedQuery == nil
-            && components.fragment == nil && components.user == nil && components.password == nil
-            && components.port == nil
+    var activityName: String {
+        switch self {
+        case .devices: "Mix View Devices Section"
+        case .sendsAndReturns: "Mix View Sends and Returns"
+        }
     }
 
-    static func send(baseURL: URL = ControllerClient.baseURL) async -> CommandReply {
+    init?(url: URL) {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme == LauncherCommand.scheme, let host = components.host,
+              components.percentEncodedQuery == nil, components.fragment == nil, components.user == nil,
+              components.password == nil, components.port == nil else { return nil }
+        self.init(rawValue: host + components.percentEncodedPath)
+    }
+
+    init?(arguments: [String]) {
+        guard arguments.count == 3 else { return nil }
+        self.init(rawValue: arguments.joined(separator: "/"))
+    }
+
+    func send(baseURL: URL = ControllerClient.baseURL) async -> CommandReply {
         do {
             let response = try await ControllerClient.post(
-                to: baseURL.appendingPathComponent("device/section/toggle"), body: "", headers: [:]
+                to: baseURL.appendingPathComponent(rawValue), body: "", headers: [:]
             )
             return response.reply { $0 == "accepted result_unverified" }
         } catch {
@@ -681,9 +694,9 @@ enum LauncherCommand {
                 )
                 return 0
             }
-            if arguments == ["device", "section", "toggle"] {
-                let reply = await DeviceSectionToggle.send(baseURL: baseURL)
-                return report(reply, for: DeviceSectionToggle.activityName, activity: activity)
+            if let command = MixViewToggle(arguments: arguments) {
+                let reply = await command.send(baseURL: baseURL)
+                return report(reply, for: command.activityName, activity: activity)
             }
             if arguments.first == "device" {
                 return try await runDeviceCommand(arguments.dropFirst())
@@ -708,7 +721,7 @@ enum LauncherCommand {
             }
             return accepted ? 0 : 1
         } catch {
-            if let command = arguments.first, ["insert", "device"].contains(command) {
+            if let command = arguments.first, ["insert", "device", "mixer"].contains(command) {
                 publish(message: InsertionDiagnosticError.activityMessage(for: error), accepted: false, activity: activity)
             }
             FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
@@ -785,6 +798,7 @@ enum LauncherCommand {
                    Specify at least one of --enabled or --window.
                    DeviceLauncher device toggle --track master --name <display name>
                    DeviceLauncher device section toggle
+                   DeviceLauncher mixer sends-returns toggle
                    DeviceLauncher device chain [cancel]
             """)
     }

@@ -193,6 +193,10 @@ open -g 'bitwig-device-launcher://device/toggle?track=master&name=Check%20EQ'
 
 `device section toggle` と `bitwig-device-launcher://device/section/toggle` は、Mix ViewのDevices Sectionの現在の表示状態を切り替える。メニューバーの `Toggle Mix View Devices Section` からも同じ操作を実行できる。拡張がBitwig APIに切り替えを要求すると `accepted result_unverified` を返す。
 
+### Mix Viewのセンドとリターンの表示切り替え
+
+`mixer sends-returns toggle` と `bitwig-device-launcher://mixer/sends-returns/toggle` は、Mix Viewのセンド欄とリターン用FXトラックを同じ表示状態に設定する。両方が表示中なら非表示、それ以外は表示に設定する。FXトラックの表示設定はArrange Viewと共通。拡張がBitwig APIに変更を要求すると `accepted result_unverified` を返し、アクティビティログに結果を記録する。
+
 Controller Extensionが変更を要求した時点で、要求を受理したことと操作結果が未確認であることを返す。
 
 ### デバイスをChainにまとめる

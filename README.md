@@ -9,6 +9,7 @@
 - 挿入時の折りたたみ、プラグインウィンドウの非表示
 - マスタートラック上のプラグインのオン・オフ、ウィンドウ操作
 - Mix Viewのデバイス一覧の表示切り替え
+- Mix Viewのセンド欄とリターン用FXトラックの一括表示切り替え
 - 選択範囲のデバイスをChainにまとめる
 
 ## 動作環境
@@ -147,6 +148,17 @@ open -g 'bitwig-device-launcher://device/section/toggle'
 
 # CLI
 "macos-app/build/Device Launcher.app/Contents/MacOS/DeviceLauncher" device section toggle
+```
+
+### Mix Viewのセンドとリターンを一緒に切り替える
+
+Bitwig StudioでMix Viewを開いて実行する。両方が表示中なら両方を隠し、片方でも隠れていれば両方を表示する。リターンの表示はArrange ViewのFXトラックにも反映される。
+
+```bash
+open -g 'bitwig-device-launcher://mixer/sends-returns/toggle'
+
+# CLI
+"macos-app/build/Device Launcher.app/Contents/MacOS/DeviceLauncher" mixer sends-returns toggle
 ```
 
 ### デバイスをChainにまとめる

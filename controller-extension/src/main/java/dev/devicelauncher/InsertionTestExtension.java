@@ -62,13 +62,14 @@ public final class InsertionTestExtension extends ControllerExtension {
         masterDevices = new MasterDeviceControl(host, host.createMasterTrack(0));
         chain = new ChainControl(host, track, device);
         verifiedInsertion = new VerifiedInsertion(host, track, device);
-        var deviceSectionVisible = host.createMixer(Application.PANEL_LAYOUT_MIX).isDeviceSectionVisible();
+        var mixView = new MixViewControl(host.createMixer(Application.PANEL_LAYOUT_MIX),
+            host.createArranger().areEffectTracksVisible());
         try {
             server = new LocalCommandServer(LocalCommandServer.PORT,
                 request -> insertDevice(request, track, device, position.get()),
                 (request, collapse) -> insertVerifiedDevice(request, track, device, position.get(), collapse),
                 steps -> insertBatch(steps, track, device, position.get()),
-                masterDevices::set, masterDevices::toggle, chain, deviceSectionVisible::toggle,
+                masterDevices::set, masterDevices::toggle, chain, mixView,
                 task -> host.scheduleTask(task, 0));
             host.println("External commands listening on 127.0.0.1:" + server.port());
         } catch (IOException e) {

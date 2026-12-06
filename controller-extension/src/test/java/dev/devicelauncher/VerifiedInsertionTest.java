@@ -11,6 +11,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -24,6 +25,7 @@ import com.bitwig.extension.controller.api.DeviceBank;
 import com.bitwig.extension.controller.api.EnumValue;
 import com.bitwig.extension.controller.api.InsertionPoint;
 import com.bitwig.extension.controller.api.IntegerValue;
+import com.bitwig.extension.controller.api.Mixer;
 import com.bitwig.extension.controller.api.PinnableCursorDevice;
 import com.bitwig.extension.controller.api.SettableBooleanValue;
 import com.bitwig.extension.controller.api.StringValue;
@@ -48,7 +50,7 @@ public final class VerifiedInsertionTest {
         stopsAtFailure(InsertionResult.COLLAPSE_UNVERIFIED, "c", "collapse_unverified inserted", 2);
         stopsAtFailure(InsertionResult.WINDOW_HIDE_UNVERIFIED, "h", "window_hide_unverified inserted", 2);
         rejectsBatchBeforeDispatch();
-        deviceSectionToggleReplies();
+        mixViewToggleReplies();
     }
 
     private static void orderedRight(boolean hideWindow) throws InterruptedException {
@@ -154,15 +156,42 @@ public final class VerifiedInsertionTest {
         }
     }
 
-    private static void deviceSectionToggleReplies() throws Exception {
+    private static void mixViewToggleReplies() throws Exception {
         var toggles = new AtomicInteger();
+        var sends = new AtomicBoolean();
+        var returns = new AtomicBoolean();
+        var devices = proxy(SettableBooleanValue.class, (p, method, args) -> {
+            check(method.getName().equals("toggle"), "unexpected devices operation " + method);
+            toggles.incrementAndGet();
+            return null;
+        });
+        var mixer = proxy(Mixer.class, (p, method, args) -> switch (method.getName()) {
+            case "isDeviceSectionVisible" -> devices;
+            case "isSendSectionVisible" -> writable(sends::get, sends::set);
+            default -> throw new AssertionError(method);
+        });
+        var mixView = new MixViewControl(mixer, writable(returns::get, returns::set));
+
         try (var server = new LocalCommandServer(0, null, null, null, null, null, null,
-            toggles::incrementAndGet, Runnable::run)) {
-            String route = "/device/section/toggle";
-            checkReply(post(server.port(), route, ""), 202, "accepted result_unverified");
-            checkReply(post(server.port(), route, "unexpected"), 400, "error unexpected_device_section_body");
-            checkReply(post(server.port(), route, ""), 202, "accepted result_unverified");
-            check(toggles.get() == 2, "one toggle per valid request");
+            mixView, Runnable::run)) {
+            String devicesRoute = "/device/section/toggle";
+            checkReply(post(server.port(), devicesRoute, ""), 202, "accepted result_unverified");
+            checkReply(post(server.port(), devicesRoute, "unexpected"), 400, "error unexpected_device_section_body");
+            checkReply(post(server.port(), devicesRoute, ""), 202, "accepted result_unverified");
+
+            String sendsReturnsRoute = "/mixer/sends-returns/toggle";
+            checkReply(post(server.port(), sendsReturnsRoute, "unexpected"), 400, "error unexpected_sends_returns_body");
+            check(!sends.get() && !returns.get(), "a rejected request must leave both settings unchanged");
+            record ToggleCase(boolean sendsInitially, boolean returnsInitially, boolean show) {}
+            for (var toggleCase : List.of(new ToggleCase(false, false, true), new ToggleCase(true, true, false),
+                new ToggleCase(true, false, true), new ToggleCase(false, true, true))) {
+                sends.set(toggleCase.sendsInitially());
+                returns.set(toggleCase.returnsInitially());
+                checkReply(post(server.port(), sendsReturnsRoute, ""), 202, "accepted result_unverified");
+                check(sends.get() == toggleCase.show() && returns.get() == toggleCase.show(),
+                    "both settings must match the target for " + toggleCase);
+            }
+            check(toggles.get() == 2, "only valid device requests toggle the devices section");
         }
     }
 

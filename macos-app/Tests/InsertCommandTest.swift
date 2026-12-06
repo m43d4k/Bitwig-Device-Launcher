@@ -83,6 +83,7 @@ struct InsertCommandTest {
 
         let activity = ActivityLog(directory: folder.appendingPathComponent("Activity"))
         try await deviceSectionToggle(activity)
+        try await sendsAndReturnsToggle(activity)
         try await waitForCLIReply(store, activity)
         try await insertionFailureActivity(store, activity)
         try await waitRequests(library, store)
@@ -161,9 +162,9 @@ struct InsertCommandTest {
     @MainActor
     private static func deviceSectionToggle(_ activity: ActivityLog) async throws {
         let url = "bitwig-device-launcher://device/section/toggle"
-        precondition(DeviceSectionToggle.matches(URL(string: url)!))
-        precondition(!DeviceSectionToggle.matches(URL(string: url + "?track=master")!))
-        precondition(!DeviceSectionToggle.matches(URL(string: "bitwig-device-launcher://device/toggle")!))
+        precondition(MixViewToggle(url: URL(string: url)!) == .devices)
+        precondition(MixViewToggle(url: URL(string: url + "?track=master")!) == nil)
+        precondition(MixViewToggle(url: URL(string: "bitwig-device-launcher://device/toggle")!) == nil)
 
         let arguments = ["device", "section", "toggle"]
         ControllerStub.respond("accepted result_unverified")
@@ -179,6 +180,23 @@ struct InsertCommandTest {
         let failureCode = await LauncherCommand.run(arguments, store: nil, baseURL: baseURL, activity: activity)
         let failure = try activity.recent().first
         precondition(failureCode == 1 && failure?.failed == true)
+    }
+
+    @MainActor
+    private static func sendsAndReturnsToggle(_ activity: ActivityLog) async throws {
+        let url = "bitwig-device-launcher://mixer/sends-returns/toggle"
+        precondition(MixViewToggle(url: URL(string: url)!) == .sendsAndReturns)
+        precondition(MixViewToggle(url: URL(string: url + "?visible=on")!) == nil)
+
+        let arguments = ["mixer", "sends-returns", "toggle"]
+        ControllerStub.respond("accepted result_unverified")
+        let code = await LauncherCommand.run(arguments, store: nil, baseURL: baseURL, activity: activity)
+        precondition(code == 0)
+        precondition(ControllerStub.requests.map { $0.url!.path } == ["/mixer/sends-returns/toggle"])
+        precondition(ControllerStub.requests.first?.httpMethod == "POST")
+        precondition(ControllerStub.requests.first?.value(forHTTPHeaderField: "X-Bitwig-Device-Launcher") == "1")
+        let entry = try activity.recent().first
+        precondition(entry?.message.hasPrefix("Mix View Sends and Returns · ") == true && entry?.failed == false)
     }
 
     private static func waitForCLIReply(_ store: LibraryStore, _ activity: ActivityLog) async throws {

@@ -67,7 +67,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
             do { try switchLibrary(to: configured) }
             catch { log(error.localizedDescription, failed: true) }
         } else if ProcessInfo.processInfo.environment["DEVICE_LAUNCHER_BACKGROUND_START"] != "1"
-            && !pendingURLs.contains(where: { ChainCommand(url: $0) != nil || DeviceSectionToggle.matches($0) }) {
+            && !pendingURLs.contains(where: { ChainCommand(url: $0) != nil || MixViewToggle(url: $0) != nil }) {
             chooseLibrary()
         }
         ready = true
@@ -86,6 +86,10 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
 
     private func handle(_ url: URL) {
         guard url.scheme == LauncherCommand.scheme else { return }
+        if let command = MixViewToggle(url: url) {
+            runMixViewToggle(command)
+            return
+        }
         switch url.host {
         case "show": showLauncher()
         case "toggle":
@@ -118,10 +122,6 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
                 }
             }
         case "device":
-            if DeviceSectionToggle.matches(url) {
-                toggleDeviceSection()
-                return
-            }
             if let command = ChainCommand(url: url) {
                 runChainCommand(command)
                 return
@@ -131,6 +131,8 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
                 return
             }
             runDeviceCommand(command)
+        case "mixer":
+            log("Invalid mixer URL. Use /sends-returns/toggle.", failed: true)
         default: break
         }
     }
@@ -275,11 +277,15 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
     }
 
     @objc private func toggleDeviceSection() {
+        runMixViewToggle(.devices)
+    }
+
+    private func runMixViewToggle(_ command: MixViewToggle) {
         let previous = deviceCommandTask
         deviceCommandTask = Task { [weak self] in
             await previous?.value
-            let reply = await DeviceSectionToggle.send()
-            self?.log("\(DeviceSectionToggle.activityName) · \(reply.message)", failed: !reply.accepted)
+            let reply = await command.send()
+            self?.log("\(command.activityName) · \(reply.message)", failed: !reply.accepted)
         }
     }
 
