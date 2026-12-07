@@ -85,6 +85,15 @@ open -g 'bitwig-device-launcher://show'
 open -g 'bitwig-device-launcher://toggle'
 ```
 
+### Bitwigショートカット一覧
+
+ポインターがあるディスプレイの前面に、ショートカット一覧を全画面で表示する。表示から3分で自動的に閉じる。
+
+```bash
+open -g 'bitwig-device-launcher://shortcuts/show'
+open -g 'bitwig-device-launcher://shortcuts/close'
+```
+
 ### デバイスの直接挿入
 
 あらかじめライブラリに登録したデバイスを指定する。

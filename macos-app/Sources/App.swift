@@ -23,6 +23,8 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
     private let menu = NSMenu()
     private var statusItem: NSStatusItem?
     private var launcher: LauncherPanel?
+    private var shortcutsPanel: ShortcutsPanel?
+    private var shortcutsTimeout: Timer?
     private var editor: LibraryEditor?
     private var library = LauncherLibrary()
     private var store: LibraryStore?
@@ -66,8 +68,9 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         if let configured = LibraryStore.configured {
             do { try switchLibrary(to: configured) }
             catch { log(error.localizedDescription, failed: true) }
-        } else if ProcessInfo.processInfo.environment["DEVICE_LAUNCHER_BACKGROUND_START"] != "1"
-            && !pendingURLs.contains(where: { ChainCommand(url: $0) != nil || MixViewToggle(url: $0) != nil }) {
+        } else if notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool == true,
+                  ProcessInfo.processInfo.environment["DEVICE_LAUNCHER_BACKGROUND_START"] != "1",
+                  pendingURLs.isEmpty {
             chooseLibrary()
         }
         ready = true
@@ -95,6 +98,12 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         case "toggle":
             if launcher?.isVisible == true { dismissLauncher() }
             else { showLauncher() }
+        case "shortcuts":
+            switch url.path {
+            case "/show": showShortcuts()
+            case "/close": closeShortcuts()
+            default: log("Invalid shortcuts URL. Use /show or /close.", failed: true)
+            }
         case "insert":
             let command: InsertCommand
             do {
@@ -235,13 +244,14 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         }
     }
 
+    private var screenUnderPointer: NSScreen? {
+        let pointer = NSEvent.mouseLocation
+        return NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main
+    }
+
     @objc private func showLauncher() {
         if store == nil { chooseLibrary() }
-        guard store != nil else { return }
-        let pointer = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main else {
-            return
-        }
+        guard store != nil, let screen = screenUnderPointer else { return }
         if launcher == nil {
             let panel = LauncherPanel()
             panel.onDismiss = { [weak self] in self?.dismissLauncher() }
@@ -263,6 +273,38 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
             NSApp.yieldActivation(to: bitwig)
             _ = bitwig.activate(from: .current, options: [])
         }
+    }
+
+    private func showShortcuts() {
+        if let shortcutsPanel {
+            shortcutsPanel.orderFrontRegardless()
+            return
+        }
+        guard let screen = screenUnderPointer else {
+            log("Cannot show Bitwig shortcuts: no display is available.", failed: true)
+            return
+        }
+        guard let url = Bundle.main.url(forResource: "bitwig-shortcuts", withExtension: "png"),
+              let image = NSImage(contentsOf: url) else {
+            log("Cannot load the bundled bitwig-shortcuts.png.", failed: true)
+            return
+        }
+        let panel = ShortcutsPanel(image: image, screen: screen)
+        shortcutsPanel = panel
+        panel.orderFrontRegardless()
+
+        let timer = Timer(timeInterval: 3 * 60, target: self, selector: #selector(closeShortcuts(_:)),
+                          userInfo: nil, repeats: false)
+        shortcutsTimeout = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    @objc private func closeShortcuts(_ sender: Any? = nil) {
+        shortcutsTimeout?.invalidate()
+        shortcutsTimeout = nil
+        shortcutsPanel?.close()
+        shortcutsPanel?.contentView = nil
+        shortcutsPanel = nil
     }
 
     private func insert(_ card: DeviceCard) {
