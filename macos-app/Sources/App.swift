@@ -102,7 +102,10 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
             switch url.path {
             case "/show": showShortcuts()
             case "/close": closeShortcuts()
-            default: log("Invalid shortcuts URL. Use /show or /close.", failed: true)
+            case "/toggle":
+                if shortcutsPanel == nil { showShortcuts() }
+                else { closeShortcuts() }
+            default: log("Invalid shortcuts URL. Use /show, /close or /toggle.", failed: true)
             }
         case "insert":
             let command: InsertCommand
@@ -293,7 +296,7 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         shortcutsPanel = panel
         panel.orderFrontRegardless()
 
-        let timer = Timer(timeInterval: 3 * 60, target: self, selector: #selector(closeShortcuts(_:)),
+        let timer = Timer(timeInterval: 5 * 60, target: self, selector: #selector(closeShortcuts(_:)),
                           userInfo: nil, repeats: false)
         shortcutsTimeout = timer
         RunLoop.main.add(timer, forMode: .common)
