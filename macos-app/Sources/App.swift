@@ -126,8 +126,8 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
             let library = library
             Task {
                 do {
-                    _ = try await command.run(library: library, store: store) { card, reply in
-                        log("\(card.title) · \(reply.activityMessage)", failed: !reply.accepted)
+                    _ = try await command.run(library: library, store: store) { title, reply in
+                        log("\(title) · \(reply.activityMessage)", failed: !reply.accepted)
                     }
                 } catch {
                     log(InsertionDiagnosticError.activityMessage(for: error), failed: true)

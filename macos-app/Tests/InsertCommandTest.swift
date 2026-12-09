@@ -84,6 +84,7 @@ struct InsertCommandTest {
         let activity = ActivityLog(directory: folder.appendingPathComponent("Activity"))
         try await deviceSectionToggle(activity)
         try await sendsAndReturnsToggle(activity)
+        try await unregisteredInsertions(library, store, activity)
         try await waitForCLIReply(store, activity)
         try await insertionFailureActivity(store, activity)
         try await waitRequests(library, store)
@@ -113,8 +114,8 @@ struct InsertCommandTest {
         for (command, flags) in [
             (try InsertCommand(arguments: ["--position", "right", "--format", "clap", "--device-id", "A", "B"][...]),
              "clap\t\tA\nclap\t\tB"),
-            (try InsertCommand(url: url("format=clap&position=right&device-id=A&hide-window&device-id=B")),
-             "clap\th\tA\nclap\t\tB")
+            (try InsertCommand(url: url("format=clap&position=right&device-id=A&hide-window&device-id=UNKNOWN")),
+             "clap\th\tA\nclap\t\tUNKNOWN")
         ] {
             ControllerStub.respond("accepted inserted position=Right\naccepted inserted position=Right")
             let (accepted, _) = try await run(command, library, store)
@@ -126,7 +127,6 @@ struct InsertCommandTest {
         }
 
         for (query, reason) in [
-            ("format=clap&device-ids=A,UNKNOWN", "not registered"),
             ("format=clap&device-id=A&format=bitwig-preset&device-id=Missing.bwpreset", "was not found"),
             ("format=clap&device-id=A&format=bitwig-native&device-id=INVALID", "UUID")
         ] {
@@ -199,6 +199,37 @@ struct InsertCommandTest {
         precondition(entry?.message.hasPrefix("Mix View Sends and Returns · ") == true && entry?.failed == false)
     }
 
+    @MainActor
+    private static func unregisteredInsertions(
+        _ library: LauncherLibrary, _ store: LibraryStore, _ activity: ActivityLog
+    ) async throws {
+        let reply = "accepted result_unverified position=End"
+        let id = "com.example.Unregistered"
+        ControllerStub.respond(reply)
+        let code = await LauncherCommand.run(
+            ["insert", "--format", "clap", "--device-id", "clap:\(id):1.2"],
+            store: store, baseURL: baseURL, activity: activity
+        )
+        precondition(code == 0, "CLI rejected an unregistered device ID")
+        precondition(ControllerStub.requests.map { $0.url!.path } == ["/insert/clap"])
+        precondition(ControllerStub.payloads == [Data(id.utf8)])
+        let entry = try activity.recent().first
+        precondition(entry?.message.contains(id) == true && entry?.failed == false)
+
+        let preset = store.myLibrary.appendingPathComponent("Unregistered Preset.bwpreset")
+        try Data().write(to: preset)
+        ControllerStub.respond(reply)
+        let (accepted, _) = try await run(
+            InsertCommand(url: url("format=bitwig-preset&device-id=Unregistered%20Preset.bwpreset")), library, store
+        )
+        precondition(accepted && ControllerStub.requests.map { $0.url!.path } == ["/insert/bitwig-preset"])
+        precondition(ControllerStub.payloads.count == 1)
+        let path = String(decoding: ControllerStub.payloads[0], as: UTF8.self)
+        precondition(path.hasPrefix("/"))
+        precondition(URL(fileURLWithPath: path).resolvingSymlinksInPath().path == preset.resolvingSymlinksInPath().path,
+                     "Unexpected preset request path: \(path)")
+    }
+
     private static func waitForCLIReply(_ store: LibraryStore, _ activity: ActivityLog) async throws {
         let arguments = ["insert", "--format", "clap", "--device-id", "A"]
         ControllerStub.respond("accepted result_unverified position=End")
@@ -269,13 +300,14 @@ struct InsertCommandTest {
 
         ControllerStub.respond("")
         let invalidCode = await LauncherCommand.run(
-            arguments + ["UNKNOWN"], store: store, baseURL: baseURL, activity: activity
+            arguments + ["--format", "bitwig-native", "--device-id", "INVALID"],
+            store: store, baseURL: baseURL, activity: activity
         )
         let invalid = try activity.recent().first
         precondition(invalidCode == 1 && ControllerStub.requests.isEmpty)
         precondition(invalid?.message.contains("stage=validation") == true)
         precondition(invalid?.message.contains("request_sent=no confirmed_insertions=0") == true)
-        precondition(invalid?.message.contains("target=Item 3 (clap \"UNKNOWN\")") == true)
+        precondition(invalid?.message.contains("target=Item 3 (bitwig-native \"INVALID\")") == true)
 
         ControllerStub.respond("error controller_timeout result_unknown", status: 504)
         let timeoutCode = await LauncherCommand.run(arguments, store: store, baseURL: baseURL, activity: activity)

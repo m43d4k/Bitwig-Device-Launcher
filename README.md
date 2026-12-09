@@ -97,7 +97,7 @@ open -g 'bitwig-device-launcher://shortcuts/toggle'
 
 ### デバイスの直接挿入
 
-あらかじめライブラリに登録したデバイスを指定する。
+デバイスの形式とIDを指定する。ランチャーへのカード登録は不要。
 
 ```bash
 # 単体

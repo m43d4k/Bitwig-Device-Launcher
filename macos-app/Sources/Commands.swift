@@ -114,10 +114,25 @@ enum InsertionClient {
         card: DeviceCard, position: InsertPosition, store: LibraryStore, mode: Mode = .standard,
         baseURL: URL = ControllerClient.baseURL
     ) async -> CommandReply {
-        let target = "\(card.format.rawValue) \(card.insertionID.debugDescription)"
+        do {
+            return try await insert(format: card.format, id: card.insertionID, position: position, store: store,
+                                    mode: mode, baseURL: baseURL)
+        } catch {
+            let target = "\(card.format.rawValue) \(card.insertionID.debugDescription)"
+            return CommandReply(message: error.localizedDescription, accepted: false,
+                                insertionDiagnostic: .validation(reason: "payload_unavailable", target: target))
+        }
+    }
+
+    static func insert(
+        format: DeviceFormat, id: String, position: InsertPosition, store: LibraryStore, mode: Mode,
+        baseURL: URL
+    ) async throws -> CommandReply {
+        let target = "\(format.rawValue) \(id.debugDescription)"
+        let canonicalID = try format.canonicalID(id)
         let payload: String
         do {
-            payload = try Self.payload(for: card, store: store)
+            payload = try Self.payload(for: format, canonicalID: canonicalID, store: store)
         } catch {
             return CommandReply(message: error.localizedDescription, accepted: false,
                                 insertionDiagnostic: .validation(reason: "payload_unavailable", target: target))
@@ -125,7 +140,7 @@ enum InsertionClient {
         do {
             let route = baseURL.appendingPathComponent(mode.rawValue, isDirectory: true)
             let response = try await ControllerClient.post(
-                to: route.appendingPathComponent(card.format.rawValue),
+                to: route.appendingPathComponent(format.rawValue),
                 body: payload,
                 headers: headers(position: position)
             )
@@ -141,21 +156,24 @@ enum InsertionClient {
     }
 
     struct BatchItem {
-        let card: DeviceCard
+        let format: DeviceFormat
         let target: String
         let collapse: Bool
         let hideWindow: Bool
         fileprivate let payload: String
 
-        init(card: DeviceCard, target: String, collapse: Bool, hideWindow: Bool, store: LibraryStore) throws {
-            let payload = try InsertionClient.payload(for: card, store: store)
+        init(
+            format: DeviceFormat, id: String, target: String, collapse: Bool, hideWindow: Bool, store: LibraryStore
+        ) throws {
+            let canonicalID = try format.canonicalID(id)
+            let payload = try InsertionClient.payload(for: format, canonicalID: canonicalID, store: store)
             guard payload.utf8.count <= 1024,
                   !payload.unicodeScalars.contains(where: {
                       (0...31).contains($0.value) || (127...159).contains($0.value)
                   }) else {
                 throw LauncherError("Invalid device ID or preset path.")
             }
-            self.card = card
+            self.format = format
             self.target = target
             self.collapse = collapse
             self.hideWindow = hideWindow
@@ -170,7 +188,7 @@ enum InsertionClient {
         let batchTarget = "batch (\(items.count) items)"
         let rows = items.map { item in
             let flags = (item.collapse ? "c" : "") + (item.hideWindow ? "h" : "")
-            return "\(item.card.format.rawValue)\t\(flags)\t\(item.payload)"
+            return "\(item.format.rawValue)\t\(flags)\t\(item.payload)"
         }
         let response: ControllerClient.Response
         do {
@@ -265,9 +283,8 @@ enum InsertionClient {
                                    confirmed: confirmed ?? defaultCount, target: target)
     }
 
-    private static func payload(for card: DeviceCard, store: LibraryStore) throws -> String {
-        let id = try card.format.canonicalID(card.insertionID)
-        return card.format == .preset ? try store.presetURL(named: id).path : id
+    private static func payload(for format: DeviceFormat, canonicalID: String, store: LibraryStore) throws -> String {
+        format == .preset ? try store.presetURL(named: canonicalID).path : canonicalID
     }
 }
 
@@ -453,7 +470,7 @@ struct InsertCommand {
     @MainActor
     func run(
         library: LauncherLibrary, store: LibraryStore, baseURL: URL = ControllerClient.baseURL,
-        report: (DeviceCard, CommandReply) -> Void
+        report: (String, CommandReply) -> Void
     ) async throws -> Bool {
         let position = position ?? library.position
         if devices.count > 1 || allModifiers.contains(.hideWindow) || devices.contains(where: {
@@ -468,10 +485,9 @@ struct InsertCommand {
             let items = try devices.enumerated().map { index, device in
                 let target = "Item \(index + 1) (\(device.format.rawValue) \(device.id.debugDescription))"
                 do {
-                    let card = try library.registeredCard(format: device.format, id: device.id)
                     let modifiers = allModifiers.union(device.modifiers)
                     return try InsertionClient.BatchItem(
-                        card: card, target: target, collapse: modifiers.contains(.collapse),
+                        format: device.format, id: device.id, target: target, collapse: modifiers.contains(.collapse),
                         hideWindow: modifiers.contains(.hideWindow), store: store
                     )
                 } catch {
@@ -482,20 +498,13 @@ struct InsertCommand {
                 }
             }
             let replies = try await InsertionClient.insertBatch(items, position: position, baseURL: baseURL)
-            for (item, reply) in zip(items, replies) {
-                report(item.card, reply)
+            for (device, reply) in zip(devices, replies) {
+                report(library.cardTitle(format: device.format, id: device.id) ?? device.id, reply)
             }
             return replies.count == items.count && replies.allSatisfy(\.accepted)
         }
 
         let device = devices[0]
-        let card: DeviceCard
-        do {
-            card = try library.registeredCard(format: device.format, id: device.id)
-        } catch {
-            throw InsertionDiagnosticError.validation(error.localizedDescription,
-                                                      reason: "device_validation_failed", target: diagnosticTarget)
-        }
         let collapse = allModifiers.contains(.collapse) || device.modifiers.contains(.collapse)
         let mode: InsertionClient.Mode = if collapse {
             .collapsed
@@ -504,9 +513,15 @@ struct InsertCommand {
         } else {
             .standard
         }
-        let reply = await InsertionClient.insert(card: card, position: position, store: store,
-                                                 mode: mode, baseURL: baseURL)
-        report(card, reply)
+        let reply: CommandReply
+        do {
+            reply = try await InsertionClient.insert(format: device.format, id: device.id, position: position,
+                                                     store: store, mode: mode, baseURL: baseURL)
+        } catch {
+            throw InsertionDiagnosticError.validation(error.localizedDescription,
+                                                      reason: "device_validation_failed", target: diagnosticTarget)
+        }
+        report(library.cardTitle(format: device.format, id: device.id) ?? device.id, reply)
         return reply.accepted
     }
 
@@ -716,8 +731,8 @@ enum LauncherCommand {
                 throw InsertionDiagnosticError.validation(error.localizedDescription,
                                                           reason: "library_unavailable", target: command.diagnosticTarget)
             }
-            let accepted = try await command.run(library: library, store: store, baseURL: baseURL) { card, reply in
-                _ = report(reply, for: card.title, activity: activity)
+            let accepted = try await command.run(library: library, store: store, baseURL: baseURL) { title, reply in
+                _ = report(reply, for: title, activity: activity)
             }
             return accepted ? 0 : 1
         } catch {

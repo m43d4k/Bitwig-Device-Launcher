@@ -122,18 +122,18 @@ struct LauncherLibrary: Codable {
         return LauncherLayout(windowWidth: width)
     }
 
-    func registeredCard(format: DeviceFormat, id: String) throws -> DeviceCard {
-        let canonical = try format.canonicalID(id)
+    func cardTitle(format: DeviceFormat, id: String) -> String? {
+        guard let canonical = try? format.canonicalID(id) else { return nil }
         for category in categories {
             for subcategory in category.subcategories {
                 if let card = subcategory.cards.first(where: {
                     $0.format == format && (try? format.canonicalID($0.insertionID)) == canonical
                 }) {
-                    return card
+                    return card.title
                 }
             }
         }
-        throw LauncherError("This format and device ID are not registered.")
+        return nil
     }
 }
 
