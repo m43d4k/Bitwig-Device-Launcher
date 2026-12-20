@@ -153,7 +153,6 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
         refreshActivity()
         menu.removeAllItems()
         addMenuItem("Show Launcher", #selector(showLauncher))
-        addMenuItem("Toggle Mix View Devices Section", #selector(toggleDeviceSection))
         addMenuItem("Edit Library…", #selector(showEditor))
         addMenuItem("Choose Bitwig My Library…", #selector(chooseLibrary))
         menu.addItem(.separator())
@@ -319,10 +318,6 @@ private final class LauncherAppDelegate: NSObject, NSApplicationDelegate, NSMenu
             let reply = await InsertionClient.insert(card: card, position: position, store: store, mode: mode)
             log("\(card.title) · \(reply.activityMessage)", failed: !reply.accepted)
         }
-    }
-
-    @objc private func toggleDeviceSection() {
-        runMixViewToggle(.devices)
     }
 
     private func runMixViewToggle(_ command: MixViewToggle) {
